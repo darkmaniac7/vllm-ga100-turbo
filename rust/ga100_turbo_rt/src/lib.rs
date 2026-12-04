@@ -13,8 +13,12 @@ use cuda_drv::{
 use numa_shm::NumaShmBuffer;
 use topology::probe_pci_topology;
 
-const P2P_MAILBOX_BYTES: usize = 32 * 1024 * 1024; // 32 MiB BAR1 mailbox per rank
+const P2P_MAILBOX_BYTES: usize = 36 * 1024 * 1024; // 36 MiB BAR1 mailbox per rank (32 MiB + 4 MiB MCTA)
 const MAX_CTAS: usize = 64;
+const MCTA_CTAS: u32 = 8;
+const MCTA_SEQ_COUNT: usize = 16 * 8; // 16 tokens * 8 CTAs
+const MCTA_SCRATCH_BYTES: usize = 16 * 2 * 8 * 64; // 16 KiB local L2 partial-ss scratchpad
+const FLAG_MULTI_CTA: u32 = 0x10;
 
 static EMBEDDED_SM80_CUBIN: &[u8] = include_bytes!("../../../build/ga100_turbo_sm80.cubin");
 static CUDA_DRV: OnceLock<Result<CudaDrv, String>> = OnceLock::new();
@@ -34,25 +38,31 @@ pub struct TurboComm {
     dual_numa: bool,
     p2p_decode_max_tokens: u32,
     use_p2p_prefill: bool,
+    mcta_fused: bool,
+    mcta_ar: bool,
 
     module: CUmodule,
     fn_1shot_sysmem: CUfunction,
     fn_1shot_p2p: CUfunction,
     fn_prefill_hier: CUfunction,
     fn_prefill_p2p: CUfunction,
+    fn_mcta_sysmem: CUfunction,
+    fn_mcta_p2p: CUfunction,
 
     shm_s0: Option<NumaShmBuffer>,
     shm_s1: Option<NumaShmBuffer>,
     ar_s0_va: CUdeviceptr,
     ar_s1_va: CUdeviceptr,
 
-    ar_seq_va: CUdeviceptr,      // u32[64] in local VRAM (monotonic per-CTA seq)
-    my_mb_va: CUdeviceptr,       // 32 MiB local BAR1 mailbox (if P2P allocated)
-    peer_table_va: CUdeviceptr,  // u64[8] device table of peer_mb_va[0..tp-1]
+    ar_seq_va: CUdeviceptr,       // u32[64] in local VRAM (1-shot & prefill seq)
+    ar_mcta_seq_va: CUdeviceptr,  // u32[128] in local VRAM (multi-CTA seq)
+    ar_mcta_va: CUdeviceptr,      // 16 KiB in local VRAM (L2 partial-ss exchange)
+    my_mb_va: CUdeviceptr,        // 36 MiB local BAR1 mailbox (if P2P allocated)
+    peer_table_va: CUdeviceptr,   // u64[8] device table of peer_mb_va[0..tp-1]
     opened_peers: Vec<CUdeviceptr>,
 }
 
-/// Probe the current CUDA context's GPU PCIe topology (BDF, NUMA node, PCI device ID, root bridge hash).
+/// Probe the current CUDA context GPU PCIe topology (BDF, NUMA node, PCI device ID, root bridge hash).
 #[no_mangle]
 pub unsafe extern "C" fn ga100_turbo_probe_current_device(
     bdf_buf: *mut c_char,
@@ -93,8 +103,8 @@ pub unsafe extern "C" fn ga100_turbo_probe_current_device(
     0
 }
 
-/// Phase 1: Create local communicator state, load embedded SM80 SASS cubin, allocate VRAM seq buffer,
-/// create NUMA-pinned shm(s) on creator ranks, and optionally allocate local 32 MiB BAR1 mailbox + IPC handle.
+/// Phase 1: Create local communicator state, load embedded SM80 SASS cubin, allocate VRAM seq/scratch buffers,
+/// create NUMA-pinned shm(s) on creator ranks, and optionally allocate local 36 MiB BAR1 mailbox + IPC handle.
 #[no_mangle]
 pub unsafe extern "C" fn ga100_turbo_create(
     rank: u32,
@@ -119,7 +129,6 @@ pub unsafe extern "C" fn ga100_turbo_create(
     };
     let session = CStr::from_ptr(session_cstr).to_string_lossy().into_owned();
 
-    // Load embedded hand-assembled SM80 SASS cubin!
     let mut module: CUmodule = ptr::null_mut();
     let rc = (d.cuModuleLoadData)(&mut module, EMBEDDED_SM80_CUBIN.as_ptr() as *const c_void);
     if rc != CUDA_SUCCESS {
@@ -136,13 +145,15 @@ pub unsafe extern "C" fn ga100_turbo_create(
         }
     };
 
-    let (fn_1shot_sysmem, fn_1shot_p2p, fn_prefill_hier, fn_prefill_p2p) = match (
+    let (fn_1shot_sysmem, fn_1shot_p2p, fn_prefill_hier, fn_prefill_p2p, fn_mcta_sysmem, fn_mcta_p2p) = match (
         get_fn(b"ga100_ar_1shot_sysmem_bf16\0"),
         get_fn(b"ga100_ar_1shot_p2p_bf16\0"),
         get_fn(b"ga100_ar_prefill_hier_bf16\0"),
         get_fn(b"ga100_ar_prefill_p2p_bf16\0"),
+        get_fn(b"ga100_ar_mcta_sysmem_bf16\0"),
+        get_fn(b"ga100_ar_mcta_p2p_bf16\0"),
     ) {
-        (Some(a), Some(b), Some(c), Some(e)) => (a, b, c, e),
+        (Some(a), Some(b), Some(c), Some(e), Some(f), Some(g)) => (a, b, c, e, f, g),
         _ => {
             eprintln!("[ga100_turbo_rt] cuModuleGetFunction failed");
             let _ = (d.cuModuleUnload)(module);
@@ -150,7 +161,6 @@ pub unsafe extern "C" fn ga100_turbo_create(
         }
     };
 
-    // Allocate & zero per-CTA sequence counters (u32[64]) in local VRAM
     let mut ar_seq_va: CUdeviceptr = 0;
     if (d.cuMemAlloc_v2)(&mut ar_seq_va, MAX_CTAS * 4) != CUDA_SUCCESS {
         let _ = (d.cuModuleUnload)(module);
@@ -158,7 +168,23 @@ pub unsafe extern "C" fn ga100_turbo_create(
     }
     let _ = (d.cuMemsetD32_v2)(ar_seq_va, 0, MAX_CTAS);
 
-    // Creator ranks create & MPOL_BIND fault-touch their socket's 64 MiB shm before barrier!
+    let mut ar_mcta_seq_va: CUdeviceptr = 0;
+    if (d.cuMemAlloc_v2)(&mut ar_mcta_seq_va, MCTA_SEQ_COUNT * 4) != CUDA_SUCCESS {
+        let _ = (d.cuMemFree_v2)(ar_seq_va);
+        let _ = (d.cuModuleUnload)(module);
+        return ptr::null_mut();
+    }
+    let _ = (d.cuMemsetD32_v2)(ar_mcta_seq_va, 0, MCTA_SEQ_COUNT);
+
+    let mut ar_mcta_va: CUdeviceptr = 0;
+    if (d.cuMemAlloc_v2)(&mut ar_mcta_va, MCTA_SCRATCH_BYTES) != CUDA_SUCCESS {
+        let _ = (d.cuMemFree_v2)(ar_mcta_seq_va);
+        let _ = (d.cuMemFree_v2)(ar_seq_va);
+        let _ = (d.cuModuleUnload)(module);
+        return ptr::null_mut();
+    }
+    let _ = (d.cuMemsetD32_v2)(ar_mcta_va, 0, MCTA_SCRATCH_BYTES / 4);
+
     let mut shm_s0 = None;
     if is_s0_creator != 0 {
         let name = format!("ga100_turbo_{}_s0", session);
@@ -166,6 +192,8 @@ pub unsafe extern "C" fn ga100_turbo_create(
             Ok(buf) => shm_s0 = Some(buf),
             Err(e) => {
                 eprintln!("[ga100_turbo_rt] {}", e);
+                let _ = (d.cuMemFree_v2)(ar_mcta_va);
+                let _ = (d.cuMemFree_v2)(ar_mcta_seq_va);
                 let _ = (d.cuMemFree_v2)(ar_seq_va);
                 let _ = (d.cuModuleUnload)(module);
                 return ptr::null_mut();
@@ -180,6 +208,8 @@ pub unsafe extern "C" fn ga100_turbo_create(
             Err(e) => {
                 eprintln!("[ga100_turbo_rt] {}", e);
                 if let Some(mut b) = shm_s0 { b.cleanup(d); }
+                let _ = (d.cuMemFree_v2)(ar_mcta_va);
+                let _ = (d.cuMemFree_v2)(ar_mcta_seq_va);
                 let _ = (d.cuMemFree_v2)(ar_seq_va);
                 let _ = (d.cuModuleUnload)(module);
                 return ptr::null_mut();
@@ -187,7 +217,6 @@ pub unsafe extern "C" fn ga100_turbo_create(
         }
     }
 
-    // Optional local 32 MiB BAR1 mailbox + CUDA IPC handle
     let mut my_mb_va: CUdeviceptr = 0;
     if alloc_p2p != 0 {
         if (d.cuMemAlloc_v2)(&mut my_mb_va, P2P_MAILBOX_BYTES) == CUDA_SUCCESS {
@@ -210,16 +239,22 @@ pub unsafe extern "C" fn ga100_turbo_create(
         dual_numa: dual_numa != 0,
         p2p_decode_max_tokens: 0,
         use_p2p_prefill: false,
+        mcta_fused: false,
+        mcta_ar: false,
         module,
         fn_1shot_sysmem,
         fn_1shot_p2p,
         fn_prefill_hier,
         fn_prefill_p2p,
+        fn_mcta_sysmem,
+        fn_mcta_p2p,
         shm_s0,
         shm_s1,
         ar_s0_va: 0,
         ar_s1_va: 0,
         ar_seq_va,
+        ar_mcta_seq_va,
+        ar_mcta_va,
         my_mb_va,
         peer_table_va: 0,
         opened_peers: Vec::new(),
@@ -234,7 +269,7 @@ pub unsafe extern "C" fn ga100_turbo_connect(
     session_cstr: *const c_char,
     s0_numa_node: i32,
     s1_numa_node: i32,
-    all_ipc_handles: *const u8, // tp * 64 bytes (or null)
+    all_ipc_handles: *const u8,
     p2p_decode_max_tokens: u32,
     enable_p2p_prefill: u32,
 ) -> c_int {
@@ -248,7 +283,6 @@ pub unsafe extern "C" fn ga100_turbo_connect(
     };
     let session = CStr::from_ptr(session_cstr).to_string_lossy().into_owned();
 
-    // Open & CUDA-register s0
     if comm.shm_s0.is_none() {
         let name = format!("ga100_turbo_{}_s0", session);
         match NumaShmBuffer::open_or_create(&name, s0_numa_node, false) {
@@ -267,7 +301,6 @@ pub unsafe extern "C" fn ga100_turbo_connect(
         }
     }
 
-    // Open & CUDA-register s1 if dual_numa, else alias s1 = s0
     if comm.dual_numa {
         if comm.shm_s1.is_none() {
             let name = format!("ga100_turbo_{}_s1", session);
@@ -290,7 +323,6 @@ pub unsafe extern "C" fn ga100_turbo_connect(
         comm.ar_s1_va = comm.ar_s0_va;
     }
 
-    // Connect peer BAR1 IPC mailboxes if requested & local mailbox exists
     let want_p2p = (p2p_decode_max_tokens != 0 || enable_p2p_prefill != 0)
         && comm.my_mb_va != 0
         && !all_ipc_handles.is_null();
@@ -357,7 +389,21 @@ pub unsafe extern "C" fn ga100_turbo_set_p2p_mode(
     }
 }
 
-/// Launch 1-shot decode OR 64-CTA hierarchical/P2P prefill BF16 AllReduce (CUDA-Graph capturable!).
+#[no_mangle]
+pub unsafe extern "C" fn ga100_turbo_set_mcta_mode(
+    comm_ptr: *mut TurboComm,
+    mcta_fused: u32,
+    mcta_ar: u32,
+) {
+    if comm_ptr.is_null() {
+        return;
+    }
+    let comm = &mut *comm_ptr;
+    comm.mcta_fused = mcta_fused != 0;
+    comm.mcta_ar = mcta_ar != 0;
+}
+
+/// Launch 1-shot/8-CTA decode OR 64-CTA hierarchical/P2P prefill BF16 AllReduce (CUDA-Graph capturable).
 #[no_mangle]
 pub unsafe extern "C" fn ga100_turbo_allreduce_bf16(
     comm_ptr: *mut TurboComm,
@@ -380,19 +426,17 @@ pub unsafe extern "C" fn ga100_turbo_allreduce_bf16(
         return -3;
     }
 
-    // Fast 1-shot decode path: num_tokens <= 16 and dim <= 8192
     if num_tokens <= 16 && dim <= 8192 {
-        return ga100_turbo_fused_ar_rms_bf16(comm_ptr, src_va, dst_va, 0, 0, num_tokens, dim, 0, 0.0, stream);
+        let fl = if comm.mcta_ar { FLAG_MULTI_CTA } else { 0 };
+        return ga100_turbo_fused_ar_rms_bf16(comm_ptr, src_va, dst_va, 0, 0, num_tokens, dim, fl, 0.0, stream);
     }
 
-    // Prefill path: total_vecs = (num_tokens * dim) / 8
     let total_elems = (num_tokens as u64) * (dim as u64);
     if (total_elems & 7) != 0 || total_elems > (u32::MAX as u64) * 8 {
         return -4;
     }
     let total_vecs = (total_elems / 8) as u32;
     let n_cta: u32 = ((total_vecs + 255) / 256).clamp(1, MAX_CTAS as u32);
-    // Align n_cta to multiple of tp when tp >= 4 and n_cta >= tp so owner workload stays balanced
     let n_cta = if comm.tp >= 4 && n_cta >= comm.tp {
         (n_cta / comm.tp) * comm.tp
     } else {
@@ -413,7 +457,7 @@ pub unsafe extern "C" fn ga100_turbo_allreduce_bf16(
     if comm.use_p2p_prefill && comm.peer_table_va != 0 {
         let mut p_ptbl = comm.peer_table_va;
         let mut p_mymb = comm.my_mb_va;
-        let mut p_cvecs: u32 = 1024; // 16 KiB/CTA/rank -> fits 12 MiB BAR1 slot up to TP8!
+        let mut p_cvecs: u32 = 1024;
         let mut args: [*mut c_void; 11] = [
             &mut p_src as *mut _ as *mut c_void,
             &mut p_dst as *mut _ as *mut c_void,
@@ -438,10 +482,9 @@ pub unsafe extern "C" fn ga100_turbo_allreduce_bf16(
         );
     }
 
-    // 64-CTA 2-Level Dual-NUMA Hierarchical Sysmem Prefill AllReduce
     let mut p_s0 = comm.ar_s0_va;
     let mut p_s1 = comm.ar_s1_va;
-    let mut p_cvecs: u32 = 2048; // 32 KiB/CTA/rank -> 64 * 4 * 32 KiB = 8 MiB (fits 24 MiB slot + 2 MiB fin/out!)
+    let mut p_cvecs: u32 = 2048;
     let mut p_nmask = comm.numa_mask;
     let mut p_mnuma = comm.my_numa;
     let mut args: [*mut c_void; 13] = [
@@ -470,8 +513,8 @@ pub unsafe extern "C" fn ga100_turbo_allreduce_bf16(
     )
 }
 
-/// Launch 1-shot Fused AllReduce + optional Residual Add + RMSNorm (Std or Gemma +1).
-/// flags: bit0=add_res, bit1=do_rms, bit2=gemma_plus1, bit3=write_ar_to_res.
+/// Launch 1-shot or 8-CTA Cooperative Fused AllReduce + optional Residual Add + RMSNorm (Std or Gemma +1).
+/// flags: bit0=add_res, bit1=do_rms, bit2=gemma_plus1, bit3=write_ar_to_res, bit4=force_multi_cta.
 #[no_mangle]
 pub unsafe extern "C" fn ga100_turbo_fused_ar_rms_bf16(
     comm_ptr: *mut TurboComm,
@@ -497,18 +540,93 @@ pub unsafe extern "C" fn ga100_turbo_fused_ar_rms_bf16(
         return -3;
     }
 
+    let use_mcta = ((flags & FLAG_MULTI_CTA) != 0) || ((flags & 2) != 0 && comm.mcta_fused);
     let mut p_src = src_va;
     let mut p_dst = dst_va;
     let mut p_res = res_va;
     let mut p_gam = gamma_va;
-    let mut p_seq = comm.ar_seq_va;
     let mut p_dim = dim;
     let mut p_rank = comm.rank;
     let mut p_tp = comm.tp;
-    let mut p_flags = flags;
+    let mut p_flags = flags & 0x0f;
     let mut p_eps = eps.to_bits();
     let mut p_invd = (1.0f32 / (dim as f32)).to_bits();
 
+    if use_mcta {
+        let total_vecs = dim / 8;
+        let mut p_qvecs = total_vecs / MCTA_CTAS;
+        let mut p_rvecs = total_vecs % MCTA_CTAS;
+        let mut p_mseq = comm.ar_mcta_seq_va;
+        let mut p_mcta = comm.ar_mcta_va;
+
+        if num_tokens <= comm.p2p_decode_max_tokens && comm.peer_table_va != 0 {
+            let mut p_ptbl = comm.peer_table_va;
+            let mut p_mymb = comm.my_mb_va;
+            let mut args: [*mut c_void; 16] = [
+                &mut p_src as *mut _ as *mut c_void,
+                &mut p_dst as *mut _ as *mut c_void,
+                &mut p_res as *mut _ as *mut c_void,
+                &mut p_gam as *mut _ as *mut c_void,
+                &mut p_ptbl as *mut _ as *mut c_void,
+                &mut p_mymb as *mut _ as *mut c_void,
+                &mut p_mseq as *mut _ as *mut c_void,
+                &mut p_mcta as *mut _ as *mut c_void,
+                &mut p_dim as *mut _ as *mut c_void,
+                &mut p_qvecs as *mut _ as *mut c_void,
+                &mut p_rvecs as *mut _ as *mut c_void,
+                &mut p_rank as *mut _ as *mut c_void,
+                &mut p_tp as *mut _ as *mut c_void,
+                &mut p_flags as *mut _ as *mut c_void,
+                &mut p_eps as *mut _ as *mut c_void,
+                &mut p_invd as *mut _ as *mut c_void,
+            ];
+            return (d.cuLaunchKernel)(
+                comm.fn_mcta_p2p,
+                MCTA_CTAS, num_tokens, 1,
+                128, 1, 1,
+                1024,
+                stream,
+                args.as_mut_ptr(),
+                ptr::null_mut(),
+            );
+        }
+
+        let mut p_s0 = comm.ar_s0_va;
+        let mut p_s1 = comm.ar_s1_va;
+        let mut p_nmask = comm.numa_mask;
+        let mut p_mnuma = comm.my_numa;
+        let mut args: [*mut c_void; 18] = [
+            &mut p_src as *mut _ as *mut c_void,
+            &mut p_dst as *mut _ as *mut c_void,
+            &mut p_res as *mut _ as *mut c_void,
+            &mut p_gam as *mut _ as *mut c_void,
+            &mut p_s0 as *mut _ as *mut c_void,
+            &mut p_s1 as *mut _ as *mut c_void,
+            &mut p_mseq as *mut _ as *mut c_void,
+            &mut p_mcta as *mut _ as *mut c_void,
+            &mut p_dim as *mut _ as *mut c_void,
+            &mut p_qvecs as *mut _ as *mut c_void,
+            &mut p_rvecs as *mut _ as *mut c_void,
+            &mut p_rank as *mut _ as *mut c_void,
+            &mut p_tp as *mut _ as *mut c_void,
+            &mut p_flags as *mut _ as *mut c_void,
+            &mut p_nmask as *mut _ as *mut c_void,
+            &mut p_eps as *mut _ as *mut c_void,
+            &mut p_invd as *mut _ as *mut c_void,
+            &mut p_mnuma as *mut _ as *mut c_void,
+        ];
+        return (d.cuLaunchKernel)(
+            comm.fn_mcta_sysmem,
+            MCTA_CTAS, num_tokens, 1,
+            128, 1, 1,
+            1024,
+            stream,
+            args.as_mut_ptr(),
+            ptr::null_mut(),
+        );
+    }
+
+    let mut p_seq = comm.ar_seq_va;
     if num_tokens <= comm.p2p_decode_max_tokens && comm.peer_table_va != 0 {
         let mut p_ptbl = comm.peer_table_va;
         let mut p_mymb = comm.my_mb_va;
@@ -587,6 +705,12 @@ pub unsafe extern "C" fn ga100_turbo_destroy(comm_ptr: *mut TurboComm) {
         }
         if comm.my_mb_va != 0 {
             let _ = (d.cuMemFree_v2)(comm.my_mb_va);
+        }
+        if comm.ar_mcta_va != 0 {
+            let _ = (d.cuMemFree_v2)(comm.ar_mcta_va);
+        }
+        if comm.ar_mcta_seq_va != 0 {
+            let _ = (d.cuMemFree_v2)(comm.ar_mcta_seq_va);
         }
         if comm.ar_seq_va != 0 {
             let _ = (d.cuMemFree_v2)(comm.ar_seq_va);

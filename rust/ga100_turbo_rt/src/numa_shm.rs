@@ -6,7 +6,7 @@ use crate::cuda_drv::{
     CUdeviceptr, CudaDrv, CUDA_SUCCESS, CU_MEMHOSTREGISTER_DEVICEMAP, CU_MEMHOSTREGISTER_PORTABLE,
 };
 
-pub const SYSMEM_BUF_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+pub const SYSMEM_BUF_BYTES: usize = 68 * 1024 * 1024; // 68 MiB (64 MiB base + 4 MiB MCTA slots)
 
 const SYS_SET_MEMPOLICY: c_long = 238; // x86_64 Linux
 const MPOL_DEFAULT: c_int = 0;
