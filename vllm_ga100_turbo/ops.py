@@ -64,6 +64,26 @@ def register_fakes() -> None:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return inp, residual
 
+    @torch.library.register_fake("ga100_turbo::fused_ar_add_rms_1cta_bf16")
+    def _fake_fused_ar_add_rms_1cta_bf16(
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        gemma_plus1: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return torch.empty_like(inp), torch.empty_like(residual)
+
+    @torch.library.register_fake("ga100_turbo::fused_ar_add_rms_1cta_inplace_bf16")
+    def _fake_fused_ar_add_rms_1cta_inplace_bf16(
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        gemma_plus1: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return inp, residual
+
     @torch.library.register_fake("ga100_turbo::fused_ar_rms_bf16")
     def _fake_fused_ar_rms_bf16(
         inp: torch.Tensor,

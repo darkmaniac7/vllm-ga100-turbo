@@ -9,11 +9,51 @@
   7. Multi-CTA (8-CTA) SASS AR + RMSNorm (via torchrun; see test_sm80_allreduce_parity.py)
 """
 import argparse
+import inspect
 import os
 import time
 import types
 import torch
 import torch.nn.functional as F
+
+
+def _marlin_gemm_call_args(x, q_w, s, zp, ws, quant_type_id, B, N, K):
+    from vllm.model_executor.layers.quantization.utils import marlin_utils
+
+    params = inspect.signature(marlin_utils._marlin_gemm).parameters
+    if "a_scales" in params:
+        args = (x, q_w, None, s, None, None, zp, ws, quant_type_id)
+    else:
+        args = (x, q_w, None, s, None, zp, ws, quant_type_id)
+    kwargs = dict(
+        size_m=B,
+        size_n=N,
+        size_k=K,
+        use_atomic_add=False,
+        use_fp32_reduce=True,
+        is_zp_float=False,
+    )
+    return args, kwargs
+
+
+def _fused_marlin_moe_call_args(
+    x, w1, w2, w1_s, w2_s, topk_w, topk_ids, quant_type_id, E, activation, act_cfg
+):
+    from vllm.model_executor.layers.fused_moe.experts.marlin_moe import fused_marlin_moe
+
+    params = inspect.signature(fused_marlin_moe).parameters
+    args = (x, w1, w2, None, None, w1_s, w2_s, topk_w, topk_ids)
+    kwargs = dict(
+        quant_type_id=quant_type_id,
+        apply_router_weight_on_input=False,
+        global_num_experts=E,
+        activation=activation,
+    )
+    if "a_scales" in params:
+        kwargs["a_scales"] = None
+    if "activation_config" in params:
+        kwargs["activation_config"] = act_cfg
+    return args, kwargs
 
 
 def bench(fn, iters=200, warmup=30):
@@ -77,6 +117,78 @@ def test_cpu_hook_logic():
         else:
             os.environ["VLLM_GA100_TURBO_EAGER_FUSE"] = old
 
+    # 4. LoRA / unwrapped linear guard
+    class _BaseLin:
+        pass
+
+    class _LoRALin(_BaseLin):
+        pass
+
+    clean = _BaseLin()
+    assert dh._is_unwrapped_linear(clean, (_BaseLin,))
+    sub_lora = _LoRALin()
+    assert not dh._is_unwrapped_linear(sub_lora, (_BaseLin,))
+    for attr in ("base_layer", "lora_a_stacked", "lora_b_stacked", "punica_wrapper", "active_lora_ids"):
+        wrapped = _BaseLin()
+        setattr(wrapped, attr, object())
+        assert not dh._is_unwrapped_linear(wrapped, (_BaseLin,)), f"failed to reject {attr}"
+
+    # 5. Qwen GDN 0.34 vs 0.32 signature compatibility gate
+    class _Gdn032:
+        def __init__(self):
+            self.in_proj_qkvz = None
+
+        def forward_cuda(self, hidden_states):
+            return hidden_states
+
+        def _output_projection(self, a, z):
+            return a
+
+        def split_ba(self, ba):
+            return ba, ba
+
+        def fix_query_key_value_ordering(self, q, ba):
+            return q
+
+    class _Gdn034(_Gdn032):
+        def __init__(self):
+            self._fused_gdn_gated_rms_norm = None
+
+        def forward_cuda(self, hidden_states, qkvz_input=None):
+            return hidden_states
+
+    assert not dh._qwen_gdn_is_compatible(_Gdn032)
+    assert dh._qwen_gdn_is_compatible(_Gdn034)
+
+    # Verify live vLLM GDN class compatibility matches its actual forward_cuda signature
+    try:
+        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+            QwenGatedDeltaNetAttention,
+        )
+        has_qkvz_arg = "qkvz_input" in inspect.signature(QwenGatedDeltaNetAttention.forward_cuda).parameters
+        assert dh._qwen_gdn_is_compatible(QwenGatedDeltaNetAttention) == has_qkvz_arg
+    except Exception:
+        pass
+
+    # 6. vLLM 0.32 & 0.34 signature binding for marlin_gemm & fused_marlin_moe
+    try:
+        from vllm.model_executor.layers.quantization.utils import marlin_utils
+        from vllm.model_executor.layers.fused_moe.experts.marlin_moe import fused_marlin_moe
+        from vllm.model_executor.layers.fused_moe.activation import ApplyMoEActivationConfig, MoEActivation
+
+        m_args, m_kwargs = _marlin_gemm_call_args(
+            None, None, None, None, None, 0, 1, 128, 128
+        )
+        inspect.signature(marlin_utils._marlin_gemm).bind(*m_args, **m_kwargs)
+
+        moe_args, moe_kwargs = _fused_marlin_moe_call_args(
+            None, None, None, None, None, None, None, 0, 32,
+            MoEActivation.SILU, ApplyMoEActivationConfig(clamp_limit=10.0),
+        )
+        inspect.signature(fused_marlin_moe).bind(*moe_args, **moe_kwargs)
+    except ImportError:
+        pass
+
     print("CPU hook logic unit tests PASS!")
 
 
@@ -129,19 +241,14 @@ def test_marlin_linear():
         w_fp = (torch.randn(K, N, device=dev, dtype=torch.bfloat16) * 0.05).contiguous()
         _, q_w, s = marlin_quantize(w_fp, scalar_types.uint4b8, 128)
         x = (torch.randn(B, K, device=dev, dtype=torch.bfloat16) * 0.5).contiguous()
-        ref = torch.ops.vllm.marlin_gemm(
-            x, q_w, None, s, None, zp, ws,
-            scalar_types.uint4b8.id, size_m=B, size_n=N, size_k=K,
-            use_atomic_add=False, use_fp32_reduce=True, is_zp_float=False,
+        mg_args, mg_kwargs = _marlin_gemm_call_args(
+            x, q_w, s, zp, ws, scalar_types.uint4b8.id, B, N, K
         )
+        ref = torch.ops.vllm.marlin_gemm(*mg_args, **mg_kwargs)
         out = torch.ops.ga100_turbo.marlin_linear_decode_bf16(x, q_w, s, None)
         err = (out.float() - ref.float()).abs().max().item()
         assert err <= 0.125, f"Marlin linear parity fail {label}: err={err}"
-        t_ref = bench(lambda: torch.ops.vllm.marlin_gemm(
-            x, q_w, None, s, None, zp, ws,
-            scalar_types.uint4b8.id, size_m=B, size_n=N, size_k=K,
-            use_atomic_add=False, use_fp32_reduce=True, is_zp_float=False,
-        ))
+        t_ref = bench(lambda: torch.ops.vllm.marlin_gemm(*mg_args, **mg_kwargs))
         t_our = bench(lambda: torch.ops.ga100_turbo.marlin_linear_decode_bf16(x, q_w, s, None))
         print(f"  {label:24s} ({B}x{K}->{N:5d}) | max_err={err:.4f} | Marlin={t_ref:6.1f} us | Turbo={t_our:6.1f} us ({t_ref/t_our:4.2f}x)")
 
@@ -192,13 +299,11 @@ def test_marlin_moe_v3():
         topk_w = F.softmax(torch.randn(B, top_k, device=dev, dtype=torch.float32), dim=-1).contiguous()
         act_cfg = ApplyMoEActivationConfig(clamp_limit=lim if lim > 0.0 else None)
 
-        ref = fused_marlin_moe(
-            x, w1, w2, None, None, w1_s, w2_s,
-            topk_w, topk_ids, quant_type_id=scalar_types.uint4b8.id,
-            apply_router_weight_on_input=False, global_num_experts=E,
-            activation=MoEActivation.SILU,
-            activation_config=act_cfg,
+        moe_args, moe_kwargs = _fused_marlin_moe_call_args(
+            x, w1, w2, w1_s, w2_s, topk_w, topk_ids,
+            scalar_types.uint4b8.id, E, MoEActivation.SILU, act_cfg,
         )
+        ref = fused_marlin_moe(*moe_args, **moe_kwargs)
         gu_acc = torch.zeros(B * top_k * 2 * N, device=dev, dtype=torch.float32)
         inter_h = torch.empty(B * top_k * N, device=dev, dtype=torch.float16)
         out_acc = torch.zeros(B * K, device=dev, dtype=torch.float32)
@@ -211,13 +316,7 @@ def test_marlin_moe_v3():
         rel = (out.float() - ref.float()).abs().max().item() / max(1.0, ref.float().abs().max().item())
         assert rel <= 0.02, f"MoE v3 parity fail {label}: rel_err={rel}"
 
-        t_ref = bench(lambda: fused_marlin_moe(
-            x, w1, w2, None, None, w1_s, w2_s,
-            topk_w, topk_ids, quant_type_id=scalar_types.uint4b8.id,
-            apply_router_weight_on_input=False, global_num_experts=E,
-            activation=MoEActivation.SILU,
-            activation_config=act_cfg,
-        ), iters=80, warmup=20)
+        t_ref = bench(lambda: fused_marlin_moe(*moe_args, **moe_kwargs), iters=80, warmup=20)
         t_our = bench(lambda: torch.ops.ga100_turbo.moe_decode_v3(
             x, w1, w1_s, w2, w2_s, topk_ids, topk_w,
             gu_acc, inter_h, out_acc, out, lim, False, True, noatomic,

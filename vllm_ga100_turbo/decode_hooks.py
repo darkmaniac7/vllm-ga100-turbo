@@ -13,6 +13,7 @@ SM80 Decode Acceleration Hooks for vLLM:
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import torch
@@ -20,6 +21,42 @@ import torch
 from .communicator import get_active_tp_comm
 
 logger = logging.getLogger("vllm.ga100_turbo")
+
+_LORA_WRAPPER_ATTRS = (
+    "base_layer",
+    "lora_a_stacked",
+    "lora_b_stacked",
+    "punica_wrapper",
+    "active_lora_ids",
+)
+
+
+def _is_unwrapped_linear(mod, allowed_types: tuple[type, ...]) -> bool:
+    if mod is None or type(mod) not in allowed_types:
+        return False
+    for attr in _LORA_WRAPPER_ATTRS:
+        if hasattr(mod, attr):
+            return False
+    return True
+
+
+def _qwen_gdn_is_compatible(cls) -> bool:
+    try:
+        sig = inspect.signature(cls.forward_cuda)
+    except Exception:
+        return False
+    if "qkvz_input" not in sig.parameters:
+        return False
+    for attr in ("_output_projection", "split_ba", "fix_query_key_value_ordering"):
+        if not hasattr(cls, attr):
+            return False
+    try:
+        init_src = inspect.getsource(cls.__init__)
+        if "_fused_gdn_gated_rms_norm" not in init_src:
+            return False
+    except Exception:
+        pass
+    return True
 
 
 def _env_on(name: str, default: str = "1") -> bool:
@@ -125,7 +162,7 @@ def _install_fused_ar_gemma_norm_hook(mode: str = "multi") -> bool:
             op = (
                 torch.ops.ga100_turbo.fused_ar_add_rms_mcta_inplace_bf16
                 if use_mcta
-                else torch.ops.ga100_turbo.fused_ar_add_rms_inplace_bf16
+                else torch.ops.ga100_turbo.fused_ar_add_rms_1cta_inplace_bf16
             )
             return op(hidden_states, residual, norm.weight, float(norm.variance_epsilon), True)
         return orig(hidden_states, residual, norm)
@@ -250,7 +287,7 @@ def _install_qwen35_eager_ar_rms_fusion(mode: str = "multi") -> None:
             op = (
                 torch.ops.ga100_turbo.fused_ar_add_rms_mcta_inplace_bf16
                 if use_mcta
-                else torch.ops.ga100_turbo.fused_ar_add_rms_inplace_bf16
+                else torch.ops.ga100_turbo.fused_ar_add_rms_1cta_inplace_bf16
             )
             return op(
                 hidden_states,
@@ -687,6 +724,12 @@ def _install_q8_dense_hooks() -> None:
 # ---------------------------------------------------------------------------
 def _install_q8_shared_expert_hook() -> None:
     try:
+        from vllm.model_executor.layers.linear import (
+            MergedColumnParallelLinear,
+            ReplicatedLinear,
+            RowParallelLinear,
+            UnquantizedLinearMethod,
+        )
         from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP
         from vllm.distributed.parallel_state import get_tensor_model_parallel_world_size
     except Exception:
@@ -706,10 +749,25 @@ def _install_q8_shared_expert_hook() -> None:
         if torch.cuda.is_current_stream_capturing():
             return None
         try:
-            gu_w = mod.gate_up_proj.weight
-            dn_w = mod.down_proj.weight
+            gu_mod = getattr(mod, "gate_up_proj", None)
+            dn_mod = getattr(mod, "down_proj", None)
             sg_mod = getattr(mod, "expert_gate", None)
-            sg_w = sg_mod.weight if sg_mod is not None else None
+            if (
+                not _is_unwrapped_linear(gu_mod, (MergedColumnParallelLinear,))
+                or not _is_unwrapped_linear(dn_mod, (RowParallelLinear,))
+                or not _is_unwrapped_linear(sg_mod, (torch.nn.Linear, ReplicatedLinear))
+                or not isinstance(getattr(gu_mod, "quant_method", None), UnquantizedLinearMethod)
+                or not isinstance(getattr(dn_mod, "quant_method", None), UnquantizedLinearMethod)
+                or (
+                    hasattr(sg_mod, "quant_method")
+                    and not isinstance(getattr(sg_mod, "quant_method", None), UnquantizedLinearMethod)
+                )
+            ):
+                mod._ga100_shared_state = False
+                return False
+            gu_w = gu_mod.weight
+            dn_w = dn_mod.weight
+            sg_w = sg_mod.weight
             if (
                 sg_w is None
                 or not gu_w.is_cuda or not dn_w.is_cuda or not sg_w.is_cuda
@@ -780,6 +838,11 @@ def _install_q8_shared_expert_hook() -> None:
 # ---------------------------------------------------------------------------
 def _install_glm5next_mlp_hook() -> None:
     try:
+        from vllm.model_executor.layers.linear import (
+            MergedColumnParallelLinear,
+            RowParallelLinear,
+            UnquantizedLinearMethod,
+        )
         from vllm.models.glm5next.common.model import Glm5NextMLP
         from vllm.distributed import tensor_model_parallel_all_reduce
         from vllm.distributed.parallel_state import get_tensor_model_parallel_world_size
@@ -800,8 +863,18 @@ def _install_glm5next_mlp_hook() -> None:
         if torch.cuda.is_current_stream_capturing():
             return None
         try:
-            gu_w = getattr(mod.gate_up_proj, "weight", None)
-            dn_w = getattr(mod.down_proj, "weight", None)
+            gu_mod = getattr(mod, "gate_up_proj", None)
+            dn_mod = getattr(mod, "down_proj", None)
+            if (
+                not _is_unwrapped_linear(gu_mod, (MergedColumnParallelLinear,))
+                or not _is_unwrapped_linear(dn_mod, (RowParallelLinear,))
+                or not isinstance(getattr(gu_mod, "quant_method", None), UnquantizedLinearMethod)
+                or not isinstance(getattr(dn_mod, "quant_method", None), UnquantizedLinearMethod)
+            ):
+                mod._ga100_glm_mlp_state = False
+                return False
+            gu_w = getattr(gu_mod, "weight", None)
+            dn_w = getattr(dn_mod, "weight", None)
             if (
                 gu_w is None or dn_w is None
                 or not isinstance(gu_w, torch.Tensor) or not isinstance(dn_w, torch.Tensor)
@@ -886,7 +959,12 @@ def _install_glm5next_mlp_hook() -> None:
 def _install_qwen_gdn_fuse_hook() -> None:
     try:
         from einops import rearrange
-        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+        from vllm.model_executor.layers.linear import (
+            ColumnParallelLinear,
+            MergedColumnParallelLinear,
+            ReplicatedLinear,
+            UnquantizedLinearMethod,
+        )
         from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn_mod
         from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
             QwenGatedDeltaNetAttention,
@@ -894,6 +972,11 @@ def _install_qwen_gdn_fuse_hook() -> None:
     except Exception:
         return
     if getattr(QwenGatedDeltaNetAttention, "_ga100_gdn_patched", False):
+        return
+    if not _qwen_gdn_is_compatible(QwenGatedDeltaNetAttention):
+        logger.info(
+            "[ga100_turbo] Qwen GDN QKVZ+ba hook skipped (incompatible forward_cuda/0.34 interface)"
+        )
         return
 
     orig_fwd_cuda = QwenGatedDeltaNetAttention.forward_cuda
@@ -908,9 +991,17 @@ def _install_qwen_gdn_fuse_hook() -> None:
         if torch.cuda.is_current_stream_capturing():
             return None
         try:
+            if (
+                not hasattr(mod, "_fused_gdn_gated_rms_norm")
+                or not hasattr(mod, "enable_fused_gdn_spec_decode")
+                or not hasattr(mod, "gqa_interleaved_layout")
+            ):
+                mod._ga100_gdn_state = False
+                return False
             p1 = getattr(mod, "in_proj_qkvz", None)
             p2 = getattr(mod, "in_proj_ba", None)
-            if p1 is None or p2 is None:
+            allowed_gdn = (ColumnParallelLinear, MergedColumnParallelLinear, ReplicatedLinear)
+            if not _is_unwrapped_linear(p1, allowed_gdn) or not _is_unwrapped_linear(p2, allowed_gdn):
                 mod._ga100_gdn_state = False
                 return False
             w1 = getattr(p1, "weight", None)

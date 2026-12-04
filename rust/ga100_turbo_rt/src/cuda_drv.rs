@@ -12,6 +12,8 @@ pub const CUDA_SUCCESS: CUresult = 0;
 pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x01;
 pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x02;
 pub const CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS: c_uint = 0x01;
+pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
+pub const CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH: c_int = 95;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -31,9 +33,12 @@ pub struct CudaDrv {
     _lib: *mut c_void,
     pub cuCtxGetDevice: unsafe extern "C" fn(*mut CUdevice) -> CUresult,
     pub cuDeviceGetPCIBusId: unsafe extern "C" fn(*mut c_char, c_int, CUdevice) -> CUresult,
+    pub cuDeviceGetAttribute: unsafe extern "C" fn(*mut c_int, c_int, CUdevice) -> CUresult,
     pub cuModuleLoadData: unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult,
     pub cuModuleUnload: unsafe extern "C" fn(CUmodule) -> CUresult,
     pub cuModuleGetFunction: unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
+    pub cuOccupancyMaxActiveBlocksPerMultiprocessor:
+        unsafe extern "C" fn(*mut c_int, CUfunction, c_int, usize) -> CUresult,
     pub cuLaunchKernel: unsafe extern "C" fn(
         CUfunction,
         c_uint, c_uint, c_uint,
@@ -41,6 +46,14 @@ pub struct CudaDrv {
         c_uint,
         CUstream,
         *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> CUresult,
+    pub cuLaunchCooperativeKernel: unsafe extern "C" fn(
+        CUfunction,
+        c_uint, c_uint, c_uint,
+        c_uint, c_uint, c_uint,
+        c_uint,
+        CUstream,
         *mut *mut c_void,
     ) -> CUresult,
     pub cuMemAlloc_v2: unsafe extern "C" fn(*mut CUdeviceptr, usize) -> CUresult,
@@ -79,10 +92,16 @@ impl CudaDrv {
                 _lib: lib,
                 cuCtxGetDevice: load_sym(lib, b"cuCtxGetDevice\0")?,
                 cuDeviceGetPCIBusId: load_sym(lib, b"cuDeviceGetPCIBusId\0")?,
+                cuDeviceGetAttribute: load_sym(lib, b"cuDeviceGetAttribute\0")?,
                 cuModuleLoadData: load_sym(lib, b"cuModuleLoadData\0")?,
                 cuModuleUnload: load_sym(lib, b"cuModuleUnload\0")?,
                 cuModuleGetFunction: load_sym(lib, b"cuModuleGetFunction\0")?,
+                cuOccupancyMaxActiveBlocksPerMultiprocessor: load_sym(
+                    lib,
+                    b"cuOccupancyMaxActiveBlocksPerMultiprocessor\0",
+                )?,
                 cuLaunchKernel: load_sym(lib, b"cuLaunchKernel\0")?,
+                cuLaunchCooperativeKernel: load_sym(lib, b"cuLaunchCooperativeKernel\0")?,
                 cuMemAlloc_v2: load_sym(lib, b"cuMemAlloc_v2\0")?,
                 cuMemFree_v2: load_sym(lib, b"cuMemFree_v2\0")?,
                 cuMemsetD32_v2: load_sym(lib, b"cuMemsetD32_v2\0")?,

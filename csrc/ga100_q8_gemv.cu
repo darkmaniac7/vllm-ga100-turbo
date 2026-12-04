@@ -473,79 +473,107 @@ extern "C" void launch_ga100_q8_quantize_weight(
         reinterpret_cast<__half*>(S), nblk);
 }
 
+constexpr int kMaxCachedDevices = 16;
+constexpr size_t kDefaultTotalSmem = 48 * 1024;
+
+template <typename KernelFn>
+static inline cudaError_t ensure_dynamic_smem(
+    KernelFn kernel, size_t dyn_smem, size_t static_smem, size_t (&cached_dyn_smem)[kMaxCachedDevices]) {
+    const size_t default_dyn = (static_smem < kDefaultTotalSmem) ? (kDefaultTotalSmem - static_smem) : 0;
+    if (dyn_smem <= default_dyn) {
+        return cudaSuccess;
+    }
+    int dev = -1;
+    cudaError_t err = cudaGetDevice(&dev);
+    if (err != cudaSuccess) {
+        return err;
+    }
+    if (dev >= 0 && dev < kMaxCachedDevices && dyn_smem <= cached_dyn_smem[dev]) {
+        return cudaSuccess;
+    }
+    err = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(dyn_smem));
+    if (err != cudaSuccess) {
+        return err;
+    }
+    if (dev >= 0 && dev < kMaxCachedDevices) {
+        cached_dyn_smem[dev] = dyn_smem;
+    }
+    return cudaSuccess;
+}
+
 template <int MAXB, bool EXACT_B>
-static void launch_q8_gemv_t(
+static int launch_q8_gemv_t(
     const void* X, const void* Q, const void* S, const void* bias, void* Y,
     int B, int K, int N, int rows_per_cta, cudaStream_t stream) {
     const size_t smem = (size_t)MAXB * K + (size_t)MAXB * (K >> 5) * sizeof(float);
     if (N <= 512 && rows_per_cta <= 4) {
-        static size_t smalln_smem = 48 * 1024;
-        if (smem > smalln_smem) {
-            cudaFuncSetAttribute(q8_gemv_smalln_kernel<MAXB, EXACT_B>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-            smalln_smem = smem;
-        }
+        static size_t smalln_smem[kMaxCachedDevices] = {};
+        constexpr size_t kSmallnStatic = sizeof(float) * 16 * MAXB;
+        cudaError_t err = ensure_dynamic_smem(
+            q8_gemv_smalln_kernel<MAXB, EXACT_B>, smem, kSmallnStatic, smalln_smem);
+        if (err != cudaSuccess) return static_cast<int>(err);
         const int rpc = (N <= 64) ? 1 : 2;
         const int grid = (N + rpc - 1) / rpc;
         q8_gemv_smalln_kernel<MAXB, EXACT_B><<<grid, 128, smem, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const int8_t*>(Q),
             reinterpret_cast<const __half*>(S), reinterpret_cast<const __nv_bfloat16*>(bias),
             reinterpret_cast<__nv_bfloat16*>(Y), B, K, N, rpc);
-        return;
+        return static_cast<int>(cudaGetLastError());
     }
-    static size_t main_smem = 48 * 1024;
-    if (smem > main_smem) {
-        cudaFuncSetAttribute(q8_gemv_kernel<MAXB, EXACT_B, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-        main_smem = smem;
-    }
+    static size_t main_smem[kMaxCachedDevices] = {};
+    cudaError_t err = ensure_dynamic_smem(
+        q8_gemv_kernel<MAXB, EXACT_B, false>, smem, 0, main_smem);
+    if (err != cudaSuccess) return static_cast<int>(err);
     const int grid = (N + rows_per_cta - 1) / rows_per_cta;
     q8_gemv_kernel<MAXB, EXACT_B, false><<<grid, 256, smem, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const int8_t*>(Q),
         reinterpret_cast<const __half*>(S), reinterpret_cast<const __nv_bfloat16*>(bias),
         reinterpret_cast<__nv_bfloat16*>(Y), nullptr, B, K, N, N, rows_per_cta);
+    return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" void launch_ga100_q8_gemv(
+extern "C" int launch_ga100_q8_gemv(
     const void* X, const void* Q, const void* S, const void* bias, void* Y,
     int B, int K, int N, int rows_per_cta, cudaStream_t stream) {
-    if (B == 1)      launch_q8_gemv_t<1, true>(X, Q, S, bias, Y, B, K, N, rows_per_cta, stream);
-    else if (B == 2) launch_q8_gemv_t<2, true>(X, Q, S, bias, Y, B, K, N, rows_per_cta, stream);
-    else if (B == 3) launch_q8_gemv_t<4, false>(X, Q, S, bias, Y, B, K, N, rows_per_cta, stream);
-    else if (B == 4) launch_q8_gemv_t<4, true>(X, Q, S, bias, Y, B, K, N, rows_per_cta, stream);
-    else if (B < 8)  launch_q8_gemv_t<8, false>(X, Q, S, bias, Y, B, K, N, rows_per_cta, stream);
-    else             launch_q8_gemv_t<8, true>(X, Q, S, bias, Y, B, K, N, rows_per_cta, stream);
+    if (B == 1)      return launch_q8_gemv_t<1, true>(X, Q, S, bias, Y, B, K, N, rows_per_cta, stream);
+    else if (B == 2) return launch_q8_gemv_t<2, true>(X, Q, S, bias, Y, B, K, N, rows_per_cta, stream);
+    else if (B == 3) return launch_q8_gemv_t<4, false>(X, Q, S, bias, Y, B, K, N, rows_per_cta, stream);
+    else if (B == 4) return launch_q8_gemv_t<4, true>(X, Q, S, bias, Y, B, K, N, rows_per_cta, stream);
+    else if (B < 8)  return launch_q8_gemv_t<8, false>(X, Q, S, bias, Y, B, K, N, rows_per_cta, stream);
+    else             return launch_q8_gemv_t<8, true>(X, Q, S, bias, Y, B, K, N, rows_per_cta, stream);
 }
 
 template <int MAXB, bool EXACT_B>
-static void launch_q8_gemv_split2_t(
+static int launch_q8_gemv_split2_t(
     const void* X, const void* Q, const void* S, void* Y1, void* Y2,
     int B, int K, int N_total, int N1, int rows_per_cta, cudaStream_t stream) {
     const size_t smem = (size_t)MAXB * K + (size_t)MAXB * (K >> 5) * sizeof(float);
-    static size_t split_smem = 48 * 1024;
-    if (smem > split_smem) {
-        cudaFuncSetAttribute(q8_gemv_kernel<MAXB, EXACT_B, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-        split_smem = smem;
-    }
+    static size_t split_smem[kMaxCachedDevices] = {};
+    cudaError_t err = ensure_dynamic_smem(
+        q8_gemv_kernel<MAXB, EXACT_B, true>, smem, 0, split_smem);
+    if (err != cudaSuccess) return static_cast<int>(err);
     const int grid = (N_total + rows_per_cta - 1) / rows_per_cta;
     q8_gemv_kernel<MAXB, EXACT_B, true><<<grid, 256, smem, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const int8_t*>(Q),
         reinterpret_cast<const __half*>(S), nullptr,
         reinterpret_cast<__nv_bfloat16*>(Y1), reinterpret_cast<__nv_bfloat16*>(Y2),
         B, K, N_total, N1, rows_per_cta);
+    return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" void launch_ga100_q8_gemv_split2(
+extern "C" int launch_ga100_q8_gemv_split2(
     const void* X, const void* Q, const void* S, void* Y1, void* Y2,
     int B, int K, int N_total, int N1, int rows_per_cta, cudaStream_t stream) {
-    if (B == 1)      launch_q8_gemv_split2_t<1, true>(X, Q, S, Y1, Y2, B, K, N_total, N1, rows_per_cta, stream);
-    else if (B == 2) launch_q8_gemv_split2_t<2, true>(X, Q, S, Y1, Y2, B, K, N_total, N1, rows_per_cta, stream);
-    else if (B == 3) launch_q8_gemv_split2_t<4, false>(X, Q, S, Y1, Y2, B, K, N_total, N1, rows_per_cta, stream);
-    else if (B == 4) launch_q8_gemv_split2_t<4, true>(X, Q, S, Y1, Y2, B, K, N_total, N1, rows_per_cta, stream);
-    else if (B < 8)  launch_q8_gemv_split2_t<8, false>(X, Q, S, Y1, Y2, B, K, N_total, N1, rows_per_cta, stream);
-    else             launch_q8_gemv_split2_t<8, true>(X, Q, S, Y1, Y2, B, K, N_total, N1, rows_per_cta, stream);
+    if (B == 1)      return launch_q8_gemv_split2_t<1, true>(X, Q, S, Y1, Y2, B, K, N_total, N1, rows_per_cta, stream);
+    else if (B == 2) return launch_q8_gemv_split2_t<2, true>(X, Q, S, Y1, Y2, B, K, N_total, N1, rows_per_cta, stream);
+    else if (B == 3) return launch_q8_gemv_split2_t<4, false>(X, Q, S, Y1, Y2, B, K, N_total, N1, rows_per_cta, stream);
+    else if (B == 4) return launch_q8_gemv_split2_t<4, true>(X, Q, S, Y1, Y2, B, K, N_total, N1, rows_per_cta, stream);
+    else if (B < 8)  return launch_q8_gemv_split2_t<8, false>(X, Q, S, Y1, Y2, B, K, N_total, N1, rows_per_cta, stream);
+    else             return launch_q8_gemv_split2_t<8, true>(X, Q, S, Y1, Y2, B, K, N_total, N1, rows_per_cta, stream);
 }
 
 template <int MAXB, bool EXACT_B, bool HAS_SG>
-static void launch_shared_t(
+static int launch_shared_t(
     const void* X, const void* Q_gu, const void* S_gu, const void* W_sg,
     const void* Q_dn, const void* S_dn, void* Mid, void* Sg, void* Y,
     int B, int K, int M, float swiglu_limit, cudaStream_t stream) {
@@ -553,54 +581,54 @@ static void launch_shared_t(
     const int gu_thr = (gu_rpc >= 4) ? 128 : (gu_rpc == 2 ? 64 : 32);
     const int gu_grid = (M + gu_rpc - 1) / gu_rpc + (HAS_SG ? 1 : 0);
     const size_t sm1 = (size_t)MAXB * K + (size_t)MAXB * (K >> 5) * sizeof(float);
-    static size_t gu_smem = 48 * 1024;
-    if (sm1 > gu_smem) {
-        cudaFuncSetAttribute(q8_shared_gu_swiglu_gate_kernel<MAXB, EXACT_B, HAS_SG>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm1);
-        gu_smem = sm1;
-    }
+    static size_t gu_smem[kMaxCachedDevices] = {};
+    constexpr size_t kGuStatic = HAS_SG ? (sizeof(float) * 4 * MAXB) : 0;
+    cudaError_t err = ensure_dynamic_smem(
+        q8_shared_gu_swiglu_gate_kernel<MAXB, EXACT_B, HAS_SG>, sm1, kGuStatic, gu_smem);
+    if (err != cudaSuccess) return static_cast<int>(err);
     q8_shared_gu_swiglu_gate_kernel<MAXB, EXACT_B, HAS_SG><<<gu_grid, gu_thr, sm1, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const int8_t*>(Q_gu),
         reinterpret_cast<const __half*>(S_gu), reinterpret_cast<const __nv_bfloat16*>(W_sg),
         reinterpret_cast<__nv_bfloat16*>(Mid), reinterpret_cast<float*>(Sg),
         B, K, M, gu_rpc, swiglu_limit);
+    err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
 
     const int dn_rpc = 8;
     const int dn_grid = (K + dn_rpc - 1) / dn_rpc;
     const size_t sm2 = (size_t)MAXB * M + (size_t)MAXB * (M >> 5) * sizeof(float);
-    static size_t dn_smem = 48 * 1024;
-    if (sm2 > dn_smem) {
-        cudaFuncSetAttribute(q8_shared_down_mul_kernel<MAXB, EXACT_B, HAS_SG>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm2);
-        dn_smem = sm2;
-    }
+    static size_t dn_smem[kMaxCachedDevices] = {};
+    err = ensure_dynamic_smem(
+        q8_shared_down_mul_kernel<MAXB, EXACT_B, HAS_SG>, sm2, 0, dn_smem);
+    if (err != cudaSuccess) return static_cast<int>(err);
     q8_shared_down_mul_kernel<MAXB, EXACT_B, HAS_SG><<<dn_grid, 256, sm2, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(Mid), reinterpret_cast<const int8_t*>(Q_dn),
         reinterpret_cast<const __half*>(S_dn), HAS_SG ? reinterpret_cast<const float*>(Sg) : nullptr,
         reinterpret_cast<__nv_bfloat16*>(Y), B, M, K, dn_rpc);
+    return static_cast<int>(cudaGetLastError());
 }
 
 template <bool HAS_SG>
-static void dispatch_shared_b(
+static int dispatch_shared_b(
     const void* X, const void* Q_gu, const void* S_gu, const void* W_sg,
     const void* Q_dn, const void* S_dn, void* Mid, void* Sg, void* Y,
     int B, int K, int M, float swiglu_limit, cudaStream_t stream) {
-    if (B == 1)      launch_shared_t<1, true, HAS_SG>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
-    else if (B == 2) launch_shared_t<2, true, HAS_SG>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
-    else if (B == 3) launch_shared_t<4, false, HAS_SG>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
-    else if (B == 4) launch_shared_t<4, true, HAS_SG>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
-    else if (B < 8)  launch_shared_t<8, false, HAS_SG>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
-    else             launch_shared_t<8, true, HAS_SG>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
+    if (B == 1)      return launch_shared_t<1, true, HAS_SG>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
+    else if (B == 2) return launch_shared_t<2, true, HAS_SG>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
+    else if (B == 3) return launch_shared_t<4, false, HAS_SG>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
+    else if (B == 4) return launch_shared_t<4, true, HAS_SG>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
+    else if (B < 8)  return launch_shared_t<8, false, HAS_SG>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
+    else             return launch_shared_t<8, true, HAS_SG>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
 }
 
-extern "C" void launch_ga100_q8_shared_expert(
+extern "C" int launch_ga100_q8_shared_expert(
     const void* X, const void* Q_gu, const void* S_gu, const void* W_sg,
     const void* Q_dn, const void* S_dn, void* Mid, void* Sg, void* Y,
     int B, int K, int M, float swiglu_limit, cudaStream_t stream) {
     if (W_sg != nullptr) {
-        dispatch_shared_b<true>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
+        return dispatch_shared_b<true>(X, Q_gu, S_gu, W_sg, Q_dn, S_dn, Mid, Sg, Y, B, K, M, swiglu_limit, stream);
     } else {
-        dispatch_shared_b<false>(X, Q_gu, S_gu, nullptr, Q_dn, S_dn, Mid, nullptr, Y, B, K, M, swiglu_limit, stream);
+        return dispatch_shared_b<false>(X, Q_gu, S_gu, nullptr, Q_dn, S_dn, Mid, nullptr, Y, B, K, M, swiglu_limit, stream);
     }
 }
 

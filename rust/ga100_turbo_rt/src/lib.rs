@@ -4,10 +4,12 @@ mod topology;
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 use cuda_drv::{
     CUdevice, CUdeviceptr, CUfunction, CUipcMemHandle, CUmodule, CUstream, CudaDrv, CUDA_SUCCESS,
+    CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
     CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS,
 };
 use numa_shm::NumaShmBuffer;
@@ -18,7 +20,15 @@ const MAX_CTAS: usize = 64;
 const MCTA_CTAS: u32 = 8;
 const MCTA_SEQ_COUNT: usize = 16 * 8; // 16 tokens * 8 CTAs
 const MCTA_SCRATCH_BYTES: usize = 16 * 2 * 8 * 64; // 16 KiB local L2 partial-ss scratchpad
+const MCTA_FLAG_OFF: u64 = 0x0002_0000;
+const MCTA_FLAG_BYTES: usize = 128 * 512; // 16 tokens * 8 CTAs * 8 ranks * 64B = 64 KiB
 const FLAG_MULTI_CTA: u32 = 0x10;
+const FLAG_FORCE_1CTA: u32 = 0x20;
+const DISPATCH_NONE: u32 = 0;
+const DISPATCH_1CTA_SYSMEM: u32 = 1;
+const DISPATCH_1CTA_P2P: u32 = 2;
+const DISPATCH_MCTA_SYSMEM: u32 = 3;
+const DISPATCH_MCTA_P2P: u32 = 4;
 
 static EMBEDDED_SM80_CUBIN: &[u8] = include_bytes!("../../../build/ga100_turbo_sm80.cubin");
 static CUDA_DRV: OnceLock<Result<CudaDrv, String>> = OnceLock::new();
@@ -40,6 +50,9 @@ pub struct TurboComm {
     use_p2p_prefill: bool,
     mcta_fused: bool,
     mcta_ar: bool,
+    mcta_max_coop_blocks_sys: u32,
+    mcta_max_coop_blocks_p2p: u32,
+    last_fused_path: AtomicU32,
 
     module: CUmodule,
     fn_1shot_sysmem: CUfunction,
@@ -231,6 +244,31 @@ pub unsafe extern "C" fn ga100_turbo_create(
         }
     }
 
+    let mut dev: CUdevice = 0;
+    let mut coop_attr: c_int = 0;
+    let mut sm_count: c_int = 0;
+    let mut blk_sys: c_int = 0;
+    let mut blk_p2p: c_int = 0;
+    if (d.cuCtxGetDevice)(&mut dev) == CUDA_SUCCESS
+        && (d.cuDeviceGetAttribute)(&mut coop_attr, CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, dev) == CUDA_SUCCESS
+        && coop_attr != 0
+        && (d.cuDeviceGetAttribute)(&mut sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) == CUDA_SUCCESS
+        && sm_count > 0
+    {
+        let _ = (d.cuOccupancyMaxActiveBlocksPerMultiprocessor)(&mut blk_sys, fn_mcta_sysmem, 128, 1024);
+        let _ = (d.cuOccupancyMaxActiveBlocksPerMultiprocessor)(&mut blk_p2p, fn_mcta_p2p, 128, 1024);
+    }
+    let mcta_max_coop_blocks_sys = if sm_count > 0 && blk_sys > 0 {
+        (sm_count as u32).saturating_mul(blk_sys as u32)
+    } else {
+        0
+    };
+    let mcta_max_coop_blocks_p2p = if sm_count > 0 && blk_p2p > 0 {
+        (sm_count as u32).saturating_mul(blk_p2p as u32)
+    } else {
+        0
+    };
+
     Box::into_raw(Box::new(TurboComm {
         rank,
         tp,
@@ -241,6 +279,9 @@ pub unsafe extern "C" fn ga100_turbo_create(
         use_p2p_prefill: false,
         mcta_fused: false,
         mcta_ar: false,
+        mcta_max_coop_blocks_sys,
+        mcta_max_coop_blocks_p2p,
+        last_fused_path: AtomicU32::new(DISPATCH_NONE),
         module,
         fn_1shot_sysmem,
         fn_1shot_p2p,
@@ -403,6 +444,87 @@ pub unsafe extern "C" fn ga100_turbo_set_mcta_mode(
     comm.mcta_ar = mcta_ar != 0;
 }
 
+/// Query last dispatched fused AR+RMS kernel path and cooperative launch capacity.
+/// last_path_out: 0=none, 1=1cta_sysmem, 2=1cta_p2p, 3=mcta_sysmem, 4=mcta_p2p.
+#[no_mangle]
+pub unsafe extern "C" fn ga100_turbo_get_dispatch_info(
+    comm_ptr: *mut TurboComm,
+    last_path_out: *mut u32,
+    max_coop_sys_out: *mut u32,
+    max_coop_p2p_out: *mut u32,
+) -> c_int {
+    if comm_ptr.is_null() {
+        return -1;
+    }
+    let comm = &*comm_ptr;
+    if !last_path_out.is_null() {
+        *last_path_out = comm.last_fused_path.load(Ordering::Relaxed);
+    }
+    if !max_coop_sys_out.is_null() {
+        *max_coop_sys_out = comm.mcta_max_coop_blocks_sys;
+    }
+    if !max_coop_p2p_out.is_null() {
+        *max_coop_p2p_out = comm.mcta_max_coop_blocks_p2p;
+    }
+    0
+}
+
+/// Test helper: jump 8-CTA sequence counters, local partial-ss done_seq slots, and flag slots
+/// to `seq_val` (e.g. 0xFFFFFFF0) so callers can exercise 32-bit epoch rollover across wrap.
+/// Callers must synchronize device and barrier all ranks before the next collective launch.
+#[no_mangle]
+pub unsafe extern "C" fn ga100_turbo_set_mcta_seq_for_test(
+    comm_ptr: *mut TurboComm,
+    seq_val: u32,
+) -> c_int {
+    if comm_ptr.is_null() {
+        return -1;
+    }
+    let comm = &*comm_ptr;
+    let d = match drv() {
+        Ok(x) => x,
+        Err(_) => return -2,
+    };
+    let rc = (d.cuMemsetD32_v2)(comm.ar_mcta_seq_va, seq_val, MCTA_SEQ_COUNT);
+    if rc != CUDA_SUCCESS {
+        return rc;
+    }
+    let mut scratch = vec![0u32; MCTA_SCRATCH_BYTES / 4];
+    for slot in 0..(MCTA_SCRATCH_BYTES / 64) {
+        scratch[slot * 16 + 1] = seq_val;
+    }
+    let rc = (d.cuMemcpyHtoD_v2)(
+        comm.ar_mcta_va,
+        scratch.as_ptr() as *const c_void,
+        MCTA_SCRATCH_BYTES,
+    );
+    if rc != CUDA_SUCCESS {
+        return rc;
+    }
+    if comm.my_mb_va != 0 {
+        let rc = (d.cuMemsetD32_v2)(comm.my_mb_va + MCTA_FLAG_OFF, seq_val, MCTA_FLAG_BYTES / 4);
+        if rc != CUDA_SUCCESS {
+            return rc;
+        }
+    }
+    if let Some(ref b) = comm.shm_s0 {
+        if !b.host_ptr.is_null() {
+            let dst = (b.host_ptr as *mut u8).add(MCTA_FLAG_OFF as usize) as *mut u32;
+            std::slice::from_raw_parts_mut(dst, MCTA_FLAG_BYTES / 4).fill(seq_val);
+        }
+    }
+    if comm.dual_numa {
+        if let Some(ref b) = comm.shm_s1 {
+            if !b.host_ptr.is_null() {
+                let dst = (b.host_ptr as *mut u8).add(MCTA_FLAG_OFF as usize) as *mut u32;
+                std::slice::from_raw_parts_mut(dst, MCTA_FLAG_BYTES / 4).fill(seq_val);
+            }
+        }
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    0
+}
+
 /// Launch 1-shot/8-CTA decode OR 64-CTA hierarchical/P2P prefill BF16 AllReduce (CUDA-Graph capturable).
 #[no_mangle]
 pub unsafe extern "C" fn ga100_turbo_allreduce_bf16(
@@ -514,7 +636,8 @@ pub unsafe extern "C" fn ga100_turbo_allreduce_bf16(
 }
 
 /// Launch 1-shot or 8-CTA Cooperative Fused AllReduce + optional Residual Add + RMSNorm (Std or Gemma +1).
-/// flags: bit0=add_res, bit1=do_rms, bit2=gemma_plus1, bit3=write_ar_to_res, bit4=force_multi_cta.
+/// flags: bit0=add_res, bit1=do_rms, bit2=gemma_plus1, bit3=write_ar_to_res,
+///        bit4=force_multi_cta, bit5=force_1cta.
 #[no_mangle]
 pub unsafe extern "C" fn ga100_turbo_fused_ar_rms_bf16(
     comm_ptr: *mut TurboComm,
@@ -540,7 +663,21 @@ pub unsafe extern "C" fn ga100_turbo_fused_ar_rms_bf16(
         return -3;
     }
 
-    let use_mcta = ((flags & FLAG_MULTI_CTA) != 0) || ((flags & 2) != 0 && comm.mcta_fused);
+    let use_p2p = num_tokens <= comm.p2p_decode_max_tokens && comm.peer_table_va != 0;
+    let want_mcta = if (flags & FLAG_FORCE_1CTA) != 0 {
+        false
+    } else if (flags & FLAG_MULTI_CTA) != 0 {
+        true
+    } else {
+        (flags & 2) != 0 && comm.mcta_fused
+    };
+    let coop_cap = if use_p2p {
+        comm.mcta_max_coop_blocks_p2p
+    } else {
+        comm.mcta_max_coop_blocks_sys
+    };
+    let use_mcta = want_mcta && coop_cap >= MCTA_CTAS.saturating_mul(num_tokens);
+
     let mut p_src = src_va;
     let mut p_dst = dst_va;
     let mut p_res = res_va;
@@ -559,7 +696,7 @@ pub unsafe extern "C" fn ga100_turbo_fused_ar_rms_bf16(
         let mut p_mseq = comm.ar_mcta_seq_va;
         let mut p_mcta = comm.ar_mcta_va;
 
-        if num_tokens <= comm.p2p_decode_max_tokens && comm.peer_table_va != 0 {
+        if use_p2p {
             let mut p_ptbl = comm.peer_table_va;
             let mut p_mymb = comm.my_mb_va;
             let mut args: [*mut c_void; 16] = [
@@ -580,14 +717,14 @@ pub unsafe extern "C" fn ga100_turbo_fused_ar_rms_bf16(
                 &mut p_eps as *mut _ as *mut c_void,
                 &mut p_invd as *mut _ as *mut c_void,
             ];
-            return (d.cuLaunchKernel)(
+            comm.last_fused_path.store(DISPATCH_MCTA_P2P, Ordering::Relaxed);
+            return (d.cuLaunchCooperativeKernel)(
                 comm.fn_mcta_p2p,
                 MCTA_CTAS, num_tokens, 1,
                 128, 1, 1,
                 1024,
                 stream,
                 args.as_mut_ptr(),
-                ptr::null_mut(),
             );
         }
 
@@ -615,19 +752,19 @@ pub unsafe extern "C" fn ga100_turbo_fused_ar_rms_bf16(
             &mut p_invd as *mut _ as *mut c_void,
             &mut p_mnuma as *mut _ as *mut c_void,
         ];
-        return (d.cuLaunchKernel)(
+        comm.last_fused_path.store(DISPATCH_MCTA_SYSMEM, Ordering::Relaxed);
+        return (d.cuLaunchCooperativeKernel)(
             comm.fn_mcta_sysmem,
             MCTA_CTAS, num_tokens, 1,
             128, 1, 1,
             1024,
             stream,
             args.as_mut_ptr(),
-            ptr::null_mut(),
         );
     }
 
     let mut p_seq = comm.ar_seq_va;
-    if num_tokens <= comm.p2p_decode_max_tokens && comm.peer_table_va != 0 {
+    if use_p2p {
         let mut p_ptbl = comm.peer_table_va;
         let mut p_mymb = comm.my_mb_va;
         let mut p_unused: u32 = 0;
@@ -647,6 +784,7 @@ pub unsafe extern "C" fn ga100_turbo_fused_ar_rms_bf16(
             &mut p_eps as *mut _ as *mut c_void,
             &mut p_invd as *mut _ as *mut c_void,
         ];
+        comm.last_fused_path.store(DISPATCH_1CTA_P2P, Ordering::Relaxed);
         return (d.cuLaunchKernel)(
             comm.fn_1shot_p2p,
             num_tokens, 1, 1,
@@ -679,6 +817,7 @@ pub unsafe extern "C" fn ga100_turbo_fused_ar_rms_bf16(
         &mut p_invd as *mut _ as *mut c_void,
         &mut p_mnuma as *mut _ as *mut c_void,
     ];
+    comm.last_fused_path.store(DISPATCH_1CTA_SYSMEM, Ordering::Relaxed);
     (d.cuLaunchKernel)(
         comm.fn_1shot_sysmem,
         num_tokens, 1, 1,

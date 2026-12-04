@@ -298,15 +298,26 @@ extern "C" void launch_ga100_q6_quantize_weight(
         reinterpret_cast<uint8_t*>(QH), reinterpret_cast<__half*>(S), nblk);
 }
 
+constexpr int kMaxCachedDevices = 16;
+constexpr size_t kDefaultTotalSmem = 48 * 1024;
+
 template <int MAXB>
-static void launch_q6_gemv_t(
+static int launch_q6_gemv_t(
     const void* X, const void* QL, const void* QH, const void* S, const void* bias, void* Y,
     int B, int K, int N, int rows_per_cta, cudaStream_t stream) {
     const size_t smem = (size_t)MAXB * K + (size_t)MAXB * (K >> 5) * sizeof(float);
-    static size_t q6_smem = 48 * 1024;
-    if (smem > q6_smem) {
-        cudaFuncSetAttribute(q6_gemv_kernel<MAXB>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-        q6_smem = smem;
+    static size_t q6_smem[kMaxCachedDevices] = {};
+    if (smem > kDefaultTotalSmem) {
+        int dev = -1;
+        cudaError_t err = cudaGetDevice(&dev);
+        if (err != cudaSuccess) return static_cast<int>(err);
+        if (!(dev >= 0 && dev < kMaxCachedDevices && smem <= q6_smem[dev])) {
+            err = cudaFuncSetAttribute(q6_gemv_kernel<MAXB>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+            if (err != cudaSuccess) return static_cast<int>(err);
+            if (dev >= 0 && dev < kMaxCachedDevices) {
+                q6_smem[dev] = smem;
+            }
+        }
     }
     const int grid = (N + rows_per_cta - 1) / rows_per_cta;
     q6_gemv_kernel<MAXB><<<grid, 256, smem, stream>>>(
@@ -314,15 +325,16 @@ static void launch_q6_gemv_t(
         reinterpret_cast<const uint8_t*>(QH), reinterpret_cast<const __half*>(S),
         reinterpret_cast<const __nv_bfloat16*>(bias), reinterpret_cast<__nv_bfloat16*>(Y),
         B, K, N, rows_per_cta);
+    return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" void launch_ga100_q6_gemv(
+extern "C" int launch_ga100_q6_gemv(
     const void* X, const void* QL, const void* QH, const void* S, const void* bias, void* Y,
     int B, int K, int N, int rows_per_cta, cudaStream_t stream) {
-    if (B <= 1)      launch_q6_gemv_t<1>(X, QL, QH, S, bias, Y, B, K, N, rows_per_cta, stream);
-    else if (B <= 2) launch_q6_gemv_t<2>(X, QL, QH, S, bias, Y, B, K, N, rows_per_cta, stream);
-    else if (B <= 4) launch_q6_gemv_t<4>(X, QL, QH, S, bias, Y, B, K, N, rows_per_cta, stream);
-    else             launch_q6_gemv_t<8>(X, QL, QH, S, bias, Y, B, K, N, rows_per_cta, stream);
+    if (B <= 1)      return launch_q6_gemv_t<1>(X, QL, QH, S, bias, Y, B, K, N, rows_per_cta, stream);
+    else if (B <= 2) return launch_q6_gemv_t<2>(X, QL, QH, S, bias, Y, B, K, N, rows_per_cta, stream);
+    else if (B <= 4) return launch_q6_gemv_t<4>(X, QL, QH, S, bias, Y, B, K, N, rows_per_cta, stream);
+    else             return launch_q6_gemv_t<8>(X, QL, QH, S, bias, Y, B, K, N, rows_per_cta, stream);
 }
 
 }  // namespace ga100_turbo
