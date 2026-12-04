@@ -171,7 +171,7 @@ __device__ __forceinline__ int32_t unpack4_q6_to_s8x4(uint32_t ql16, uint32_t qh
 }
 
 template <int MAXB>
-__global__ void __launch_bounds__(256) q6_gemv_kernel(
+__global__ void __launch_bounds__(256, 4) q6_gemv_kernel(
     const __nv_bfloat16* __restrict__ X,
     const uint8_t* __restrict__ QL,
     const uint8_t* __restrict__ QH,
@@ -245,7 +245,7 @@ __global__ void __launch_bounds__(256) q6_gemv_kernel(
 #pragma unroll
         for (int b = 0; b < MAXB; ++b) acc[b] = 0.0f;
 
-#pragma unroll 4
+#pragma unroll 1
         for (int v = lane; v < nvec; v += 32) {
             const uint2 ql = __ldg(ql_row + v);
             const uint32_t qh = __ldg(qh_row + v);
@@ -303,6 +303,11 @@ static void launch_q6_gemv_t(
     const void* X, const void* QL, const void* QH, const void* S, const void* bias, void* Y,
     int B, int K, int N, int rows_per_cta, cudaStream_t stream) {
     const size_t smem = (size_t)MAXB * K + (size_t)MAXB * (K >> 5) * sizeof(float);
+    static size_t q6_smem = 48 * 1024;
+    if (smem > q6_smem) {
+        cudaFuncSetAttribute(q6_gemv_kernel<MAXB>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+        q6_smem = smem;
+    }
     const int grid = (N + rows_per_cta - 1) / rows_per_cta;
     q6_gemv_kernel<MAXB><<<grid, 256, smem, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(X), reinterpret_cast<const uint8_t*>(QL),
@@ -316,7 +321,8 @@ extern "C" void launch_ga100_q6_gemv(
     int B, int K, int N, int rows_per_cta, cudaStream_t stream) {
     if (B <= 1)      launch_q6_gemv_t<1>(X, QL, QH, S, bias, Y, B, K, N, rows_per_cta, stream);
     else if (B <= 2) launch_q6_gemv_t<2>(X, QL, QH, S, bias, Y, B, K, N, rows_per_cta, stream);
-    else             launch_q6_gemv_t<4>(X, QL, QH, S, bias, Y, B, K, N, rows_per_cta, stream);
+    else if (B <= 4) launch_q6_gemv_t<4>(X, QL, QH, S, bias, Y, B, K, N, rows_per_cta, stream);
+    else             launch_q6_gemv_t<8>(X, QL, QH, S, bias, Y, B, K, N, rows_per_cta, stream);
 }
 
 }  // namespace ga100_turbo

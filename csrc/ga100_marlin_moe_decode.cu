@@ -1063,6 +1063,103 @@ __global__ void ga100_moe_v3_finalize_out_kernel(
     }
 }
 
+// Zero-atomic fused W13 + SwiGLU kernel for high-CTA decode (B=4..8, e.g. DFlash2 verify).
+// Eliminates global gu_acc FP32 atomics AND the separate swiglu_zero launch when (N/64)*slots >= 256!
+__global__ void __launch_bounds__(128) ga100_moe_v3_w13_nosplit_kernel(
+    const __nv_bfloat16* __restrict__ X, const int32_t* __restrict__ w1, const __nv_bfloat16* __restrict__ s1,
+    const int32_t* __restrict__ ids, const float* __restrict__ wts, __half* __restrict__ inter_h,
+    int K, int N, int top_k, float swiglu_limit, int mul_input_weight) {
+    extern __shared__ __half x_sh[]; // [K]
+    const int n_tile = blockIdx.x;
+    const int slot = blockIdx.y;
+    const int e = ids[slot];
+    if (e < 0) return;
+    const int b = slot / top_k;
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int col = lane >> 2;
+    const int rpair = lane & 3;
+    const int rk0 = 2 * rpair, rk2 = 2 * (rpair + 4);
+    const int num_groups = K >> 7;
+    const int n2 = N * 2;
+
+    const __nv_bfloat16* X_row = X + (size_t)b * K;
+    for (int i = threadIdx.x; i < K; i += blockDim.x) {
+        x_sh[i] = __float2half_rn(__bfloat162float(X_row[i]));
+    }
+    __syncthreads();
+
+    const int32_t* W_e = w1 + (size_t)e * (size_t)(K >> 4) * (size_t)(n2 * 2);
+    const __nv_bfloat16* S_e = s1 + (size_t)e * (size_t)num_groups * (size_t)n2;
+    const int gate_tile = n_tile;
+    const int up_tile = n_tile + (N >> 6);
+    float g_tot[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float u_tot[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const __half2 hzero = __float2half2_rn(0.0f);
+
+    for (int g = warp; g < num_groups; g += nwarps) {
+        __half2 ga0[4] = {hzero, hzero, hzero, hzero};
+        __half2 ga1[4] = {hzero, hzero, hzero, hzero};
+        __half2 ua0[4] = {hzero, hzero, hzero, hzero};
+        __half2 ua1[4] = {hzero, hzero, hzero, hzero};
+        const int sh_gbase = g << 7;
+#pragma unroll
+        for (int kt = 0; kt < 8; ++kt) {
+            const int k_tile = (g << 3) + kt;
+            const int sh0 = sh_gbase + (kt << 4);
+            const __half2 x01 = *reinterpret_cast<const __half2*>(x_sh + sh0 + rk0);
+            const __half2 x23 = *reinterpret_cast<const __half2*>(x_sh + sh0 + rk2);
+            const int32_t* w_row = W_e + (size_t)k_tile * (size_t)(n2 * 2);
+            const uint4 qg = __ldg(reinterpret_cast<const uint4*>(w_row + gate_tile * 128) + lane);
+            const uint4 qu = __ldg(reinterpret_cast<const uint4*>(w_row + up_tile * 128) + lane);
+            marlin_tile_accum_h2(qg, x01, x23, ga0, ga1);
+            marlin_tile_accum_h2(qu, x01, x23, ua0, ua1);
+        }
+        const __nv_bfloat16* s_row = S_e + (size_t)g * n2;
+        float sg[8], su[8];
+        load_scales_auto_8(s_row + gate_tile * 64, col, num_groups, sg);
+        load_scales_auto_8(s_row + up_tile * 64, col, num_groups, su);
+        h2_acc_add_scaled(ga0, ga1, sg, g_tot);
+        h2_acc_add_scaled(ua0, ua1, su, u_tot);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        g_tot[i] += __shfl_xor_sync(0xffffffffu, g_tot[i], 1);
+        g_tot[i] += __shfl_xor_sync(0xffffffffu, g_tot[i], 2);
+        u_tot[i] += __shfl_xor_sync(0xffffffffu, u_tot[i], 1);
+        u_tot[i] += __shfl_xor_sync(0xffffffffu, u_tot[i], 2);
+    }
+    __shared__ float sm_g[4][64];
+    __shared__ float sm_u[4][64];
+    if (rpair == 0) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int c0 = j * 16 + col;
+            sm_g[warp][c0] = g_tot[2 * j];
+            sm_g[warp][c0 + 8] = g_tot[2 * j + 1];
+            sm_u[warp][c0] = u_tot[2 * j];
+            sm_u[warp][c0 + 8] = u_tot[2 * j + 1];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 64) {
+        const int c = threadIdx.x;
+        float gv = sm_g[0][c] + sm_g[1][c] + sm_g[2][c] + sm_g[3][c];
+        float uv = sm_u[0][c] + sm_u[1][c] + sm_u[2][c] + sm_u[3][c];
+        if (mul_input_weight) {
+            const float rw = wts[slot];
+            gv *= rw;
+            uv *= rw;
+        }
+        if (swiglu_limit > 0.0f) {
+            gv = fminf(gv, swiglu_limit);
+            uv = fmaxf(fminf(uv, swiglu_limit), -swiglu_limit);
+        }
+        inter_h[(size_t)slot * N + n_tile * 64 + c] = __float2half_rn((gv / (1.0f + __expf(-gv))) * uv);
+    }
+}
+
 extern "C" void launch_ga100_moe_decode_v3(
     const void* hidden_states, const void* w1, const void* w1_scale, const void* w2, const void* w2_scale,
     const void* topk_ids, const void* topk_weights, void* gu_acc, void* inter_h, void* out_acc, void* out,
@@ -1070,16 +1167,25 @@ extern "C" void launch_ga100_moe_decode_v3(
     int use_noatomic_w2, cudaStream_t stream) {
     const int slots = B * top_k;
     const int num_groups_k = K >> 7;
-    const int gpc = pick_gpc(num_groups_k, (N >> 6) * slots);
-    dim3 ga(N >> 6, slots, (num_groups_k + gpc - 1) / gpc);
-    ga100_moe_v3_w13_kernel<<<ga, 32 * gpc, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(hidden_states), reinterpret_cast<const int32_t*>(w1),
-        reinterpret_cast<const __nv_bfloat16*>(w1_scale), reinterpret_cast<const int32_t*>(topk_ids),
-        reinterpret_cast<const float*>(topk_weights), reinterpret_cast<float*>(gu_acc),
-        K, N, top_k, gpc, mul_input_weight);
+    if ((N >> 6) * slots >= 256 && K <= 8192) {
+        dim3 ga(N >> 6, slots);
+        ga100_moe_v3_w13_nosplit_kernel<<<ga, 128, (size_t)K * sizeof(__half), stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(hidden_states), reinterpret_cast<const int32_t*>(w1),
+            reinterpret_cast<const __nv_bfloat16*>(w1_scale), reinterpret_cast<const int32_t*>(topk_ids),
+            reinterpret_cast<const float*>(topk_weights), reinterpret_cast<__half*>(inter_h),
+            K, N, top_k, swiglu_limit, mul_input_weight);
+    } else {
+        const int gpc = pick_gpc(num_groups_k, (N >> 6) * slots);
+        dim3 ga(N >> 6, slots, (num_groups_k + gpc - 1) / gpc);
+        ga100_moe_v3_w13_kernel<<<ga, 32 * gpc, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(hidden_states), reinterpret_cast<const int32_t*>(w1),
+            reinterpret_cast<const __nv_bfloat16*>(w1_scale), reinterpret_cast<const int32_t*>(topk_ids),
+            reinterpret_cast<const float*>(topk_weights), reinterpret_cast<float*>(gu_acc),
+            K, N, top_k, gpc, mul_input_weight);
 
-    ga100_moe_v3_swiglu_zero_kernel<<<slots, 256, 0, stream>>>(
-        reinterpret_cast<float*>(gu_acc), reinterpret_cast<__half*>(inter_h), N, swiglu_limit);
+        ga100_moe_v3_swiglu_zero_kernel<<<slots, 256, 0, stream>>>(
+            reinterpret_cast<float*>(gu_acc), reinterpret_cast<__half*>(inter_h), N, swiglu_limit);
+    }
 
     if (use_noatomic_w2) {
         dim3 gb(K >> 6, B, 2);
