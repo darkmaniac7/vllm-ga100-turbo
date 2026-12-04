@@ -1,0 +1,102 @@
+"""PyTorch custom-op loader and FakeTensor registrations for vllm_ga100_turbo."""
+import ctypes
+from pathlib import Path
+import torch
+
+_PKG_DIR = Path(__file__).resolve().parent
+
+_RT_SO = _PKG_DIR / "libga100_turbo_rt.so"
+if _RT_SO.exists():
+    ctypes.CDLL(str(_RT_SO), mode=ctypes.RTLD_GLOBAL)
+
+from . import _C_ga100_turbo as _C  # noqa: E402, F401
+
+_FAKES_REGISTERED = False
+
+
+def register_fakes() -> None:
+    global _FAKES_REGISTERED
+    if _FAKES_REGISTERED:
+        return
+    _FAKES_REGISTERED = True
+
+    @torch.library.register_fake("ga100_turbo::allreduce_bf16")
+    def _fake_allreduce_bf16(inp: torch.Tensor) -> torch.Tensor:
+        return torch.empty_like(inp)
+
+    @torch.library.register_fake("ga100_turbo::fused_ar_add_rms_bf16")
+    def _fake_fused_ar_add_rms_bf16(
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        gemma_plus1: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return torch.empty_like(inp), torch.empty_like(residual)
+
+    @torch.library.register_fake("ga100_turbo::fused_ar_add_rms_inplace_bf16")
+    def _fake_fused_ar_add_rms_inplace_bf16(
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        gemma_plus1: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return inp, residual
+
+    @torch.library.register_fake("ga100_turbo::fused_ar_rms_bf16")
+    def _fake_fused_ar_rms_bf16(
+        inp: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        gemma_plus1: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return torch.empty_like(inp), torch.empty_like(inp)
+
+    @torch.library.register_fake("ga100_turbo::marlin_moe_decode_bf16")
+    def _fake_marlin_moe_decode_bf16(
+        hidden_states, w1, w1_scale, w2, w2_scale, topk_ids, topk_weights,
+        inter_buf, output, swiglu_limit, mul_input_weight, mul_output_weight
+    ) -> None:
+        return None
+
+    @torch.library.register_fake("ga100_turbo::marlin_linear_decode_bf16")
+    def _fake_marlin_linear_decode_bf16(x, w, s, bias):
+        return torch.empty((x.shape[0], s.shape[1]), dtype=x.dtype, device=x.device)
+
+    @torch.library.register_fake("ga100_turbo::bf16_gemv")
+    def _fake_bf16_gemv(x, w, bias):
+        out_shape = list(x.shape)
+        out_shape[-1] = w.shape[0]
+        return torch.empty(out_shape, dtype=x.dtype, device=x.device)
+
+    @torch.library.register_fake("ga100_turbo::q8_gemv")
+    def _fake_q8_gemv(x, q, s, bias, rows_per_cta):
+        out_shape = list(x.shape)
+        out_shape[-1] = q.shape[0]
+        return torch.empty(out_shape, dtype=x.dtype, device=x.device)
+
+    @torch.library.register_fake("ga100_turbo::moe_decode_v2")
+    def _fake_moe_decode_v2(x, w1, s1, w2, s2, ids, wts, gu_acc, out_acc, out, swiglu_limit, mul_in, mul_out) -> None:
+        return None
+
+    @torch.library.register_fake("ga100_turbo::q8_shared_expert")
+    def _fake_q8_shared_expert(x, q_gu, s_gu, w_sg, q_dn, s_dn, mid, sg):
+        return torch.empty_like(x)
+
+    @torch.library.register_fake("ga100_turbo::moe_decode_v3")
+    def _fake_moe_decode_v3(x, w1, s1, w2, s2, ids, wts, gu_acc, inter_h, out_acc, out, swiglu_limit, mul_in, mul_out, use_noatomic) -> None:
+        return None
+
+    @torch.library.register_fake("ga100_turbo::topk8_256_softmax")
+    def _fake_topk8_256(gating, w, ids, renorm) -> None:
+        return None
+
+    @torch.library.register_fake("ga100_turbo::q6_gemv")
+    def _fake_q6_gemv(x, ql, qh, s, bias, rpc):
+        out_shape = list(x.shape)
+        out_shape[-1] = ql.shape[0]
+        return torch.empty(out_shape, dtype=x.dtype, device=x.device)
+
+
+register_fakes()

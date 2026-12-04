@@ -1,0 +1,6 @@
+{
+  "ga100_ar_1shot_sysmem_bf16": {"regs": 72, "smem": 1024, "barriers": 1},
+  "ga100_ar_1shot_p2p_bf16":    {"regs": 72, "smem": 1024, "barriers": 1},
+  "ga100_ar_prefill_hier_bf16": {"regs": 72, "smem": 1024, "barriers": 1},
+  "ga100_ar_prefill_p2p_bf16":  {"regs": 72, "smem": 1024, "barriers": 1}
+}

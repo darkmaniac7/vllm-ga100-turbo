@@ -1,0 +1,6 @@
+build/
+*.egg-info/
+__pycache__/
+*.so
+*.o
+rust/ga100_turbo_rt/target/

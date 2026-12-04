@@ -1,0 +1,183 @@
+# vllm-ga100-turbo
+
+Zero-fork vLLM plugin bringing hand-assembled SM80 SASS collectives, a Rust NUMA/P2P runtime, and custom Ampere decode kernels to unmodified vLLM on PCIe GA100 GPUs (A100 80 GB PCIe and unlocked 80 GB CMP 170HX).
+
+## Overview
+
+PCIe-only GA100 rigs without NVLink lose substantial throughput in stock vLLM across three bottlenecks:
+
+1. **Multi-GPU collectives over PCIe and dual-socket NUMA:** Stock PyNCCL all-reduce adds high latency at small decode batch sizes (`B=1..2`), while cross-type PCIe BAR1 P2P between mixed GA100 silicon (`0x20B5` A100 + `0x20C2` CMP 170HX) can fault or return zeros.
+2. **BF16 dense and LM-head decode bandwidth:** In GPTQ/W4A16 MoE models such as `Qwen3.5-35B-A3B-GPTQ-Int4`, BF16 attention projections, shared-expert MLPs, and the vocabulary LM head dominate per-token HBM traffic (`>80%` of bytes read per decode step).
+3. **Small-batch MoE and shared-expert launch overhead:** Generic W4A16 MoE and multi-op shared-expert paths under-utilize GA100 memory bandwidth at `B=1..4` inside CUDA Graphs.
+
+`vllm-ga100-turbo` registers through vLLM's `vllm.general_plugins` entry point with zero patches to vLLM source files.
+
+## Architecture
+
+| Component | Path | Role |
+|---|---|---|
+| **SM80 SASS Collectives** | `sass/ga100_turbo_allreduce.asm`, `tools/pack_sm80_cubin.py` | 1,921 verified SM80 SASS instruction slots (0 hazards via `nvdisasm` + hazard checker) packed into a standalone SM80 `.cubin`: Push-Only BAR1 P2P (TP2 PHB), Hybrid P2P + Auto-NUMA Sysmem (TP4), Dual-NUMA Sysmem (TP8), `NUMA-Hier64` prefill all-reduce, and fused 1-shot AR + RMSNorm (standard and Gemma `1+w`). |
+| **Rust Runtime** | `rust/ga100_turbo_rt/` | `libga100_turbo_rt.so` embeds the verified SM80 `.cubin`, probes PCIe switch/NUMA topology and PCI device IDs via sysfs, manages pinned NUMA-local shared memory (`mbind`), and enforces a **Mixed-GPU Device-ID Safety Guard** that automatically blocks direct BAR1 P2P whenever distinct GA100 PCI device IDs share a TP group (zero Xids on mixed A100 + CMP rigs). |
+| **FP16-Scale `Q8_0` DP4A Dense + LM-Head GEMV** | `csrc/ga100_q8_gemv.cu` | On-load symmetric int8 quantization (32-element blocks, FP16 block scales, `34 B / 32 weights`) with a vectorized activation-quantization prologue and DP4A inner loop. Hits `1.95 TB/s` (97% of CMP 170HX HBM2e peak) on the Qwen3.5 LM head (`292.4 us`, `1.73x` vs BF16 cuBLAS) and `2.30x` on QKVZ TP1 (`14.58 us`). |
+| **Fused 2-Launch Q8 Shared-Expert** | `csrc/ga100_q8_gemv.cu` | Collapses Qwen3.5's 6 shared-expert launches per layer (`gate_up`, `SiLU*mul`, `shared_expert_gate`, `sigmoid`, `down_proj`, scale multiply) into 2 CUDA Graph launches, computing `sigmoid(X @ W_gate^T)` in one extra parallel CTA at zero wall-clock cost (`10.94 vs 28.62 us`, `2.61x` at TP1 B=1; `1.55x-2.70x` across TP1..TP8, B=1..4). |
+| **`half2` `LOP3` + `HFMA2` W4A16 MoE v3** | `csrc/ga100_marlin_moe_decode.cu` | Native Marlin `lop3.b32 (0xea)` + `__hfma2` int4-to-FP16 dequantization, shared-memory activation caching, hoisted `swiglu_zero`, `scale_perm_single` support for `N=128`, and automatic zero-atomic `w2` (`N<=128`) vs split-K atomic `w2` (`N>=256`). Beats stock `fused_marlin_moe` inside CUDA Graphs across all `B=1..4` (`2.09x` Qwen TP1, `2.33x` TP2, `2.81x` TP4, `1.84x` GLM-5.3 TP4 at B=1). |
+| **BF16 Skinny GEMV** | `csrc/ga100_bf16_gemv.cu` | Low-overhead BF16 decode GEMV for small projections (`N<=64` at `B=2..4`, and `B=1` layers when `Q8_0` is off). |
+| **vLLM Plugin & Hooks** | `vllm_ga100_turbo/` | Registers communicator override (`communicator.py`), decode hooks (`decode_hooks.py`), and Inductor AR+RMSNorm pass (`fusion_pass.py`). Supports both Py3.14 (vLLM 0.34) and Py3.12 (vLLM 0.32) ABIs. |
+
+## Benchmark Methodology
+
+All measurements were collected back-to-back on the same 8-GPU PCIe Gen4 x16 server (6x unlocked 80 GB CMP 170HX + 2x A100 80 GB PCIe, dual-socket EPYC, no NVLink) using `tests/bench_vllm_ab.py` against live vLLM OpenAI endpoints with prefix caching disabled (`--no-enable-prefix-caching`):
+
+- **B1 Decode (`tok/s`):** Median of 3 sequential `128`-token generations at `temperature=0`, plus warm TTFT.
+- **Cold Prefill (`pp512`, `pp2048`):** Unique-prefix prompts (~740 and ~2,810 tokens) to defeat caching.
+- **Concurrent Decode (`B4`, `B8`):** 4 and 8 parallel `128`-token streams reporting aggregate end-to-end `tok/s` and mean per-user `tok/s`.
+- **Parity & Quality:** 4 deterministic greedy prompts hashed per run (SHA-256), plus a 60-item deterministic accuracy suite (`tests/quality_gate.py`) for Qwen3.5.
+- **Stability:** Zero new NVIDIA Xids across the entire matrix.
+
+## Benchmarks: Qwen3.5-35B-A3B-GPTQ-Int4 (vLLM 0.34)
+
+### Single-GPU Progression (1x CMP 170HX 80 GB)
+
+| Stage | Attention | B1 Decode (`tok/s`) | Gain vs Stock | pp2816 (`tok/s`) | B4 Agg (`tok/s`) | B8 Agg (`tok/s`) | Quality Gate |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Stock vLLM | `FLASH_ATTN` | 177.5 | baseline | 18,494.3 | 572.3 | 1,030.8 | 60/60 (100%) |
+| + BF16 Skinny GEMV | `FLASH_ATTN` | 193.4 | +9.0% | 18,392.5 | 562.1 | 1,033.6 | - |
+| + `Q8_0` Dense & LM-Head | `FLASH_ATTN` | 216.9 | +22.2% | 18,571.1 | 582.4 | 1,012.0 | 60/60 (100%) |
+| + Split-K MoE v2 | `FLASH_ATTN` | 229.7 | +29.4% | 18,711.1 | 589.7 | 1,010.7 | - |
+| **Turbo v3** (`half2-LOP3` MoE + Fused Shared-Expert + FP16-Scale Q8) | `FLASH_ATTN` | 253.7 | +42.9% | 18,597.0 | 594.1 | 1,022.6 | - |
+| **Turbo v3** (best prefill + B8) | `FLASHINFER` | 259.5 | +46.2% | **19,203.0** | 593.9 | **1,035.4** | - |
+| **Turbo v3** (peak B1 + B4) | `TRITON_ATTN` | **270.2** | **+52.2%** | 17,716.5 | **605.7** | 1,023.7 | **60/60 (100%)** |
+
+### Full 5-Topology Stock vs Turbo v3 Matrix
+
+| Topology | Configuration | B1 Decode (`tok/s`) | Gain vs Stock | pp2816 (`tok/s`) | B4 Agg (`user`) | B8 Agg (`user`) |
+|---|---|---:|---:|---:|---:|---:|
+| **TP1 A100 80GB** | Stock (`FLASH_ATTN`) | 161.5 | baseline | 16,414.3 | 527.9 (144.9) | 950.3 (129.7) |
+| **TP1 A100 80GB** | **Turbo v3** (`FLASH_ATTN`) | **227.3** | **+40.7%** | 15,623.9 | **564.2** (156.4) | **962.7** (131.4) |
+| **TP1 CMP 170HX** | Stock (`FLASH_ATTN`) | 177.5 | baseline | 18,494.3 | 572.3 (158.1) | 1,030.8 (141.2) |
+| **TP1 CMP 170HX** | **Turbo v3** (`FLASHINFER`) | 259.5 | +46.2% | **19,203.0** | 593.9 (164.8) | **1,035.4** (142.8) |
+| **TP1 CMP 170HX** | **Turbo v3** (`TRITON_ATTN`) | **270.2** | **+52.2%** | 17,716.5 | **605.7** (168.4) | 1,023.7 (141.1) |
+| **TP2 PHB** (2x CMP) | Stock Custom AR (`CUSTOM, PYNCCL`) | 194.5 | baseline | 18,707.7 | 606.5 (170.6) | 1,124.5 (157.6) |
+| **TP2 PHB** (2x CMP) | Stock FlashInfer PCIe IPC | 206.8 | +6.3% | 18,932.1 | 644.4 (180.0) | 1,210.1 (168.7) |
+| **TP2 PHB** (2x CMP) | **Turbo v3** (`FLASH_ATTN`, Push-Only P2P + FI B>2) | **258.7** | **+33.0% / +25.1% vs FI** | **19,019.8** | **728.7** (208.0) | **1,230.0** (172.3) |
+| **TP4 Single-Socket** (4x CMP) | Stock PyNCCL | 179.0 | baseline | 7,812.3 | 544.7 (150.3) | 858.6 (118.2) |
+| **TP4 Single-Socket** (4x CMP) | Stock FlashInfer PCIe IPC | 209.2 | +16.9% | 7,864.7 | 604.5 (168.8) | 1,053.9 (145.4) |
+| **TP4 Single-Socket** (4x CMP) | Turbo v3 (`FLASH_ATTN`, `EAGER_FUSE=1`) | 282.1 | +57.6% | **18,963.1**\* | 713.5 (203.9) | 1,080.7 (150.6) |
+| **TP4 Single-Socket** (4x CMP) | Turbo v3 (`TRITON_ATTN`, `EAGER_FUSE=1`) | 271.5 | +51.7% | 18,933.9\* | **723.2** (208.1) | 1,100.8 (153.4) |
+| **TP4 Single-Socket** (4x CMP) | **Turbo v3** (`TRITON_ATTN`, `EAGER_FUSE=0`, 4/4 exact SHAs) | **294.7** | **+64.6% / +40.9% vs FI** | 18,536.2\* | 714.7 (203.1) | **1,122.5** (156.8) |
+| **TP8 Dual-Socket Mixed** (6x CMP + 2x A100) | Stock PyNCCL (`NCCL_P2P_DISABLE=1`) | 110.3 | baseline | 2,687.5 | 264.3 (77.2) | 404.1 (56.4) |
+| **TP8 Dual-Socket Mixed** (6x CMP + 2x A100) | **Turbo v3** (Dual-NUMA Sysmem + Safety Guard) | **130.3** | **+18.1%** | **2,736.4** | **277.4** (78.5) | 397.2 (54.6) |
+
+*\*Note on Qwen3.5 TP4 prefill: the jump from `7,864` to `~18,900 tok/s` comes from setting `NCCL_P2P_LEVEL=SYS` alongside Turbo, enabling PCIe switch P2P in NCCL during large prefill reductions rather than from Turbo decode kernels.*
+
+## Benchmarks: GLM-5.3-Flash-TWIN-W4A16-MTP (vLLM 0.32)
+
+| Topology & Mode | Configuration | B1 Decode (`tok/s`) | Gain vs Stock | pp737 (`tok/s`) | pp2807 (`tok/s`) | B4 Agg (`user`) | B8 Agg (`user`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **TP4 Single-Socket** (No Draft) | Stock PyNCCL | 93.7 | baseline | 2,469.9 | 2,276.6 | 203.1 (68.1) | 376.7 (52.5) |
+| **TP4 Single-Socket** (No Draft) | Tuned FlashInfer PCIe IPC (`NCCL_P2P_LEVEL=SYS`) | 105.5 | +12.6% | 4,378.5 | 3,750.0 | 270.6 (85.1) | **510.5** (75.7) |
+| **TP4 Single-Socket** (No Draft) | **Turbo v3** (Hybrid SASS AR + `NUMA-Hier64` Prefill + Q8 + MoE v3) | **108.7** | **+16.0% / +3.0% vs FI** | **4,381.5** | **5,762.0** (**2.53x** / +53.7% vs FI) | **282.0** (84.2, +38.8%) | 505.8 (75.3) |
+| **TP4 Single-Socket** (DFlash2, `k=7`) | Tuned FlashInfer PCIe IPC + DFlash2 | **218.5** | baseline (spec) | 3,940.6 | **5,524.9** | 415.7 (145.3) | **652.5** (106.4) |
+| **TP4 Single-Socket** (DFlash2, `k=7`) | **Turbo v3** + DFlash2 | 212.6 | -2.7% | **4,250.8** (+7.9%) | 5,508.5 | **500.6** (167.9, **+20.4%**) | 639.4 (109.6) |
+| **TP8 Dual-Socket Mixed** (No Draft) | Stock PyNCCL (`NCCL_P2P_DISABLE=1`) | 89.6 | baseline | **1,167.5** | 1,002.6 | 222.0 (65.3) | 354.5 (50.4) |
+| **TP8 Dual-Socket Mixed** (No Draft) | **Turbo v3** (Dual-NUMA Sysmem + Safety Guard + Q8 + MoE v3) | **107.6** | **+20.1%** | 1,137.1 | **1,187.3** (+18.4%) | **256.1** (75.1, +15.4%) | **378.3** (53.9, +6.7%) |
+
+Both GLM-5.3 TP4 and TP8 Turbo v3 runs matched 3 of 4 deterministic greedy prompt hashes byte-for-byte against stock PyNCCL with zero Xids. On GLM-5.3 TP4 (where both FlashInfer and Turbo ran with identical `NCCL_P2P_LEVEL=SYS`), Turbo's `NUMA-Hier64` prefill all-reduce lifted `pp2807` from `3,750.0` to `5,762.0 tok/s` (`+53.7%`).
+
+## In-Graph Kernel Microbenchmarks (CUDA Graph Timing)
+
+All decode kernels were verified inside `torch.cuda.CUDAGraph` (never eager dispatch alone) to guarantee real wall-clock speedups under vLLM's full-graph decode capture:
+
+| Kernel | Shape | Stock (`us`) | Turbo v3 (`us`) | Speedup |
+|---|---|---:|---:|---:|
+| `Q8_0` Dense GEMV (Qwen3.5 QKVZ TP1) | `B=1, K=2048, N=10240` | 33.5 | 14.58 | **2.30x** |
+| `Q8_0` LM Head GEMV (Qwen3.5 vocab) | `B=1, K=2048, N=248320` | 505.8 | 292.4 | **1.73x** (`1.95 TB/s`) |
+| Fused 2-Launch Q8 Shared-Expert (TP1) | `B=1, K=2048, I=512` | 28.62 | 10.94 | **2.61x** |
+| `half2-LOP3` MoE v3 (Qwen3.5 TP1) | `B=1, K=2048, N=512, top_k=8` | 34.5 | 16.5 | **2.09x** |
+| `half2-LOP3` MoE v3 (Qwen3.5 TP2) | `B=1, K=2048, N=256, top_k=8` | 32.6 | 14.0 | **2.33x** |
+| `half2-LOP3` MoE v3 (Qwen3.5 TP4, zero-atomic) | `B=1, K=2048, N=128, top_k=8` | 32.4 | 11.5 | **2.81x** |
+| `half2-LOP3` MoE v3 (GLM-5.3 TP4) | `B=1, K=4096, N=512, top_k=8` | 51.3 | 27.8 | **1.84x** |
+
+## Building
+
+Prerequisites: CUDA Toolkit (`nvcc`, `nvdisasm` with `sm_80`), `nasm`, Rust (`cargo`), Python 3.10+, and PyTorch matching your target vLLM container or virtualenv.
+
+```bash
+# Build SM80 SASS cubin (verified via nvdisasm + hazard checker), Rust runtime, CUDA kernels, and local PyTorch extension
+make all
+
+# Or build extensions inside both target Docker ABIs (vLLM 0.34 Py3.14 and vLLM 0.32 Py3.12)
+make sass rust cuda ext-docker site
+```
+
+The assembled plugin tree lands in `build/site/vllm_ga100_turbo/`. Add `build/site` to `PYTHONPATH` (or install with `pip install --no-build-isolation -e .`).
+
+## Usage
+
+### Single GPU (Peak Decode)
+
+```bash
+PYTHONPATH=/path/to/build/site \
+VLLM_GA100_TURBO=1 \
+VLLM_GA100_TURBO_Q8_DENSE=1 \
+VLLM_GA100_TURBO_MARLIN_MOE=1 \
+vllm serve Qwen/Qwen3.5-35B-A3B-GPTQ-Int4 \
+  --dtype bfloat16 --quantization gptq_marlin \
+  --attention-backend TRITON_ATTN
+```
+
+Use `--attention-backend FLASHINFER` instead of `TRITON_ATTN` when maximizing long-context prefill and `B=8` throughput.
+
+### Homogeneous TP2 / TP4 (Single-Socket PCIe, Hybrid SASS + FlashInfer)
+
+```bash
+PYTHONPATH=/path/to/build/site \
+VLLM_GA100_TURBO=1 \
+VLLM_GA100_TURBO_Q8_DENSE=1 \
+VLLM_GA100_TURBO_MARLIN_MOE=1 \
+VLLM_GA100_TURBO_MAX_AR_TOKENS=2 \
+VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 \
+NCCL_P2P_LEVEL=SYS \
+vllm serve Qwen/Qwen3.5-35B-A3B-GPTQ-Int4 \
+  --tensor-parallel-size 4 --dtype bfloat16 --quantization gptq_marlin \
+  --attention-backend TRITON_ATTN
+```
+
+### Dual-Socket Mixed GA100 TP8 (A100 + CMP 170HX, Zero-Xid Safe Mode)
+
+```bash
+PYTHONPATH=/path/to/build/site \
+VLLM_GA100_TURBO=1 \
+VLLM_GA100_TURBO_Q8_DENSE=1 \
+VLLM_GA100_TURBO_MARLIN_MOE=1 \
+VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=0 \
+NCCL_P2P_DISABLE=1 \
+vllm serve Qwen/Qwen3.5-35B-A3B-GPTQ-Int4 \
+  --tensor-parallel-size 8 --dtype bfloat16 --quantization gptq_marlin
+```
+
+## Environment Variables
+
+| Variable | Default | Description |
+|---|---:|---|
+| `VLLM_GA100_TURBO` | `0` | Master plugin enable (`1` activates collectives and default decode hooks). |
+| `VLLM_GA100_TURBO_Q8_DENSE` | `0` | Quantize BF16 dense projections and LM head on load to FP16-scale `Q8_0` DP4A GEMV (`B<=4`). |
+| `VLLM_GA100_TURBO_SHARED_FUSE` | `1` | Enable fused 2-launch Q8 shared-expert MLP (requires `VLLM_GA100_TURBO_Q8_DENSE=1`). |
+| `VLLM_GA100_TURBO_MARLIN_MOE` | `0` | Enable `half2-LOP3` SM80 W4A16 Marlin MoE v3 decode kernel (`B<=VLLM_GA100_TURBO_MOE_MAX_B`). |
+| `VLLM_GA100_TURBO_MOE_MAX_B` | `4` | Maximum token batch size routed to MoE v3 decode kernel. |
+| `VLLM_GA100_TURBO_BF16_GEMV` | `1` | Enable BF16 skinny decode GEMV (`N<=64` at `B=2..4`, all `N<=16384` at `B=1` when `Q8_0` is off). |
+| `VLLM_GA100_TURBO_MAX_AR_TOKENS` | `auto` | Max decode tokens handled by SASS all-reduce before delegating to the fallback backend (`2` recommended when paired with FlashInfer PCIe IPC). |
+| `VLLM_GA100_TURBO_TRANSPORT` | `auto` | Collective transport override (`auto`, `p2p`, `sysmem`). Mixed-GPU groups force `sysmem` automatically. |
+| `VLLM_GA100_TURBO_EAGER_FUSE` | `0` | Eager 1-CTA fused AR + Gemma RMSNorm (`0` recommended on TP4 so multi-CTA SASS AR pairs with FlashInfer RMSNorm). |
+| `VLLM_GA100_TURBO_FUSE_RMS` | `1` | Register SM80 Inductor AR + RMSNorm fusion pass when `torch.compile` fusion is enabled. |
+
+## Verification & Tests
+
+- `make verify-sass` runs the SM80 SASS assembler/verifier unit suite and `nvdisasm` hazard audit.
+- `tests/test_sm80_allreduce_parity.py` validates TP2/TP4/TP8 all-reduce numerical parity against PyTorch/NCCL.
+- `tests/test_sm80_decode_kernels.py` validates `Q8_0` dense, fused shared-expert, BF16 skinny GEMV, and `half2-LOP3` MoE v3 against reference FP16/Marlin outputs.
+- `tests/bench_vllm_ab.py` and `tests/quality_gate.py` reproduce the end-to-end throughput and 60-item accuracy benchmarks.
+
+## License
+
+MIT License (see `LICENSE`). The Ampere NASM SASS macro headers (`sass/sass_sm80.inc`, `sass/sass_ext_sm80.inc`) and offline SM80 SASS verification toolchain (`tools/sass_toolchain/`) derive from `llm.asm` (MIT License, Copyright (c) 2026 Alexey Fateev).
