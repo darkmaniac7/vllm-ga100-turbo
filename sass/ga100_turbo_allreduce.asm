@@ -323,25 +323,18 @@ TURBO_KERNEL ga100_ar_1shot_sysmem_bf16
     S_ISETP_U32_R       CMP_LT, P1, R44, R12, CTRL_YLD(13)
     S_BRA               .s1_peer_lp, PRED_P1, CTRL_ALU(5)
 
-    ; Optional: flags & 1 (add residual in-place: res = res + sum)
+    ; Optional: flags & 1 (add residual: round AR sum to BF16 RNE first, then res + ar_bf16)
     S_LOP3_I            R58, R14, 1, LOP3_AND, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_EQ, P1, R58, 0, CTRL_YLD(13)
     S_BRA               .s1_chk_wr_res, PRED_P1, CTRL_ALU(5)
 
+    PACK_BF16_RNE_8     R16, R17, R18, R19, R20, R21, R22, R23, R32, R33, R34, R35, R58, R59
+    UNPACK_BF16_8       R32, R33, R34, R35, R16, R17, R18, R19, R20, R21, R22, R23
     S_IMAD_WIDE_U32_R   R46, R1, R31, R6, CTRL_ALU(6)   ; res_ptr
     S_LDG_E_128         R32, R46, 0, CTRL_WR(0, 6)
     S_NOP               CTRL_WAIT(1, 1)
     UNPACK_ADD_BF16_8   R32, R33, R34, R35, R36, R37, R38, R39, R40, R41, R42, R43, R16, R17, R18, R19, R20, R21, R22, R23
-    ; Pack a COPY in R36..R43 -> R32..R35 so R16..R23 stay untouched FP32 for RMSNorm!
-    S_MOV_R             R36, R16, CTRL_ALU(1)
-    S_MOV_R             R37, R17, CTRL_ALU(1)
-    S_MOV_R             R38, R18, CTRL_ALU(1)
-    S_MOV_R             R39, R19, CTRL_ALU(1)
-    S_MOV_R             R40, R20, CTRL_ALU(1)
-    S_MOV_R             R41, R21, CTRL_ALU(1)
-    S_MOV_R             R42, R22, CTRL_ALU(1)
-    S_MOV_R             R43, R23, CTRL_ALU(6)
-    PACK_BF16_RNE_8     R36, R37, R38, R39, R40, R41, R42, R43, R32, R33, R34, R35, R58, R59
+    PACK_BF16_RNE_8     R16, R17, R18, R19, R20, R21, R22, R23, R32, R33, R34, R35, R58, R59
     S_STG_E_128         R46, 0, R32, CTRL_RD(1, 6)
     S_NOP               CTRL_WAIT(2, 1)
     ; Re-unpack rounded BF16 into R16..R23 so RMSNorm matches vllm fused_add_rms_norm bit-for-bit!
@@ -761,23 +754,17 @@ TURBO_KERNEL ga100_ar_1shot_p2p_bf16
     S_ISETP_U32_R       CMP_LT, P1, R44, R12, CTRL_YLD(13)
     S_BRA               .p1_peer_lp, PRED_P1, CTRL_ALU(5)
 
-    ; Optional Residual Add (flags & 1)
+    ; Optional Residual Add (flags & 1: round AR sum to BF16 RNE first, then res + ar_bf16)
     S_LOP3_I            R58, R14, 1, LOP3_AND, CTRL_ALU(6)
     S_ISETP_U32_I       CMP_EQ, P1, R58, 0, CTRL_YLD(13)
     S_BRA               .p1_chk_wr_res, PRED_P1, CTRL_ALU(5)
+    PACK_BF16_RNE_8     R16, R17, R18, R19, R20, R21, R22, R23, R32, R33, R34, R35, R58, R59
+    UNPACK_BF16_8       R32, R33, R34, R35, R16, R17, R18, R19, R20, R21, R22, R23
     S_IMAD_WIDE_U32_R   R46, R1, R31, R6, CTRL_ALU(6)
     S_LDG_E_128         R32, R46, 0, CTRL_WR(0, 6)
     S_NOP               CTRL_WAIT(1, 1)
     UNPACK_ADD_BF16_8   R32, R33, R34, R35, R36, R37, R38, R39, R40, R41, R42, R43, R16, R17, R18, R19, R20, R21, R22, R23
-    S_MOV_R             R36, R16, CTRL_ALU(1)
-    S_MOV_R             R37, R17, CTRL_ALU(1)
-    S_MOV_R             R38, R18, CTRL_ALU(1)
-    S_MOV_R             R39, R19, CTRL_ALU(1)
-    S_MOV_R             R40, R20, CTRL_ALU(1)
-    S_MOV_R             R41, R21, CTRL_ALU(1)
-    S_MOV_R             R42, R22, CTRL_ALU(1)
-    S_MOV_R             R43, R23, CTRL_ALU(6)
-    PACK_BF16_RNE_8     R36, R37, R38, R39, R40, R41, R42, R43, R32, R33, R34, R35, R58, R59
+    PACK_BF16_RNE_8     R16, R17, R18, R19, R20, R21, R22, R23, R32, R33, R34, R35, R58, R59
     S_STG_E_128         R46, 0, R32, CTRL_RD(1, 6)
     S_NOP               CTRL_WAIT(2, 1)
     UNPACK_BF16_8       R32, R33, R34, R35, R16, R17, R18, R19, R20, R21, R22, R23

@@ -161,21 +161,28 @@ def test_cpu_hook_logic():
     assert dh._qwen_gdn_is_compatible(_Gdn034)
 
     # Verify live vLLM GDN class compatibility matches its actual forward_cuda signature
+    gdn_cls = None
     try:
         from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
-            QwenGatedDeltaNetAttention,
+            QwenGatedDeltaNetAttention as gdn_cls,
         )
-        has_qkvz_arg = "qkvz_input" in inspect.signature(QwenGatedDeltaNetAttention.forward_cuda).parameters
-        assert dh._qwen_gdn_is_compatible(QwenGatedDeltaNetAttention) == has_qkvz_arg
-    except Exception:
-        pass
+    except ImportError:
+        gdn_cls = None
+    if gdn_cls is not None:
+        has_qkvz_arg = "qkvz_input" in inspect.signature(gdn_cls.forward_cuda).parameters
+        assert dh._qwen_gdn_is_compatible(gdn_cls) == has_qkvz_arg
 
     # 6. vLLM 0.32 & 0.34 signature binding for marlin_gemm & fused_marlin_moe
+    marlin_mods = None
     try:
         from vllm.model_executor.layers.quantization.utils import marlin_utils
         from vllm.model_executor.layers.fused_moe.experts.marlin_moe import fused_marlin_moe
         from vllm.model_executor.layers.fused_moe.activation import ApplyMoEActivationConfig, MoEActivation
-
+        marlin_mods = (marlin_utils, fused_marlin_moe, ApplyMoEActivationConfig, MoEActivation)
+    except ImportError:
+        marlin_mods = None
+    if marlin_mods is not None:
+        marlin_utils, fused_marlin_moe, ApplyMoEActivationConfig, MoEActivation = marlin_mods
         m_args, m_kwargs = _marlin_gemm_call_args(
             None, None, None, None, None, 0, 1, 128, 128
         )
@@ -186,8 +193,6 @@ def test_cpu_hook_logic():
             MoEActivation.SILU, ApplyMoEActivationConfig(clamp_limit=10.0),
         )
         inspect.signature(fused_marlin_moe).bind(*moe_args, **moe_kwargs)
-    except ImportError:
-        pass
 
     print("CPU hook logic unit tests PASS!")
 

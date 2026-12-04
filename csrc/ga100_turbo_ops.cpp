@@ -36,9 +36,10 @@ int ga100_turbo_connect(
 
 void ga100_turbo_set_p2p_mode(void* comm_ptr, uint32_t p2p_decode_max_tokens, uint32_t use_p2p_prefill);
 void ga100_turbo_set_mcta_mode(void* comm_ptr, uint32_t mcta_fused, uint32_t mcta_ar);
+void ga100_turbo_set_coop_caps(void* comm_ptr, uint32_t max_coop_sys, uint32_t max_coop_p2p);
 int ga100_turbo_get_dispatch_info(
     void* comm_ptr, uint32_t* last_path_out, uint32_t* max_coop_sys_out, uint32_t* max_coop_p2p_out);
-int ga100_turbo_set_mcta_seq_for_test(void* comm_ptr, uint32_t seq_val);
+int ga100_turbo_set_mcta_seq_for_test(void* comm_ptr, uint32_t seq_sys, uint32_t seq_p2p);
 
 int ga100_turbo_allreduce_bf16(
     void* comm_ptr, uint64_t src_va, uint64_t dst_va, uint32_t num_tokens, uint32_t dim, void* stream);
@@ -223,6 +224,13 @@ static void set_mcta_mode(int64_t handle, bool mcta_fused, bool mcta_ar) {
         reinterpret_cast<void*>(handle), mcta_fused ? 1u : 0u, mcta_ar ? 1u : 0u);
 }
 
+static void set_coop_caps(int64_t handle, int64_t max_coop_sys, int64_t max_coop_p2p) {
+    ga100_turbo_set_coop_caps(
+        reinterpret_cast<void*>(handle),
+        static_cast<uint32_t>(max_coop_sys),
+        static_cast<uint32_t>(max_coop_p2p));
+}
+
 static std::tuple<std::string, int64_t, int64_t> get_dispatch_info(int64_t handle) {
     uint32_t path = 0, coop_sys = 0, coop_p2p = 0;
     int rc = ga100_turbo_get_dispatch_info(
@@ -239,9 +247,11 @@ static std::tuple<std::string, int64_t, int64_t> get_dispatch_info(int64_t handl
     return {std::string(name), static_cast<int64_t>(coop_sys), static_cast<int64_t>(coop_p2p)};
 }
 
-static void set_mcta_seq_for_test(int64_t handle, int64_t seq_val) {
+static void set_mcta_seq_for_test(int64_t handle, int64_t seq_sys, int64_t seq_p2p) {
     int rc = ga100_turbo_set_mcta_seq_for_test(
-        reinterpret_cast<void*>(handle), static_cast<uint32_t>(seq_val));
+        reinterpret_cast<void*>(handle),
+        static_cast<uint32_t>(seq_sys),
+        static_cast<uint32_t>(seq_p2p));
     TORCH_CHECK(rc == 0, "ga100_turbo_set_mcta_seq_for_test failed rc=", rc);
 }
 
@@ -875,6 +885,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("connect_comm", &connect_comm);
     m.def("set_p2p_mode", &set_p2p_mode);
     m.def("set_mcta_mode", &set_mcta_mode);
+    m.def("set_coop_caps", &set_coop_caps);
     m.def("get_dispatch_info", &get_dispatch_info);
     m.def("set_mcta_seq_for_test", &set_mcta_seq_for_test);
     m.def("destroy_comm", &destroy_comm);

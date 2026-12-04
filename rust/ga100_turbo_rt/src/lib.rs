@@ -68,8 +68,12 @@ pub struct TurboComm {
     ar_s1_va: CUdeviceptr,
 
     ar_seq_va: CUdeviceptr,       // u32[64] in local VRAM (1-shot & prefill seq)
-    ar_mcta_seq_va: CUdeviceptr,  // u32[128] in local VRAM (multi-CTA seq)
-    ar_mcta_va: CUdeviceptr,      // 16 KiB in local VRAM (L2 partial-ss exchange)
+    ar_mcta_seq_va: CUdeviceptr,  // u32[2*128] in local VRAM (base: sysmem=[0..128), p2p=[128..256))
+    ar_mcta_seq_sys_va: CUdeviceptr,
+    ar_mcta_seq_p2p_va: CUdeviceptr,
+    ar_mcta_va: CUdeviceptr,      // 2 * 16 KiB in local VRAM (base: sysmem + p2p partial-ss scratchpads)
+    ar_mcta_sys_va: CUdeviceptr,
+    ar_mcta_p2p_va: CUdeviceptr,
     my_mb_va: CUdeviceptr,        // 36 MiB local BAR1 mailbox (if P2P allocated)
     peer_table_va: CUdeviceptr,   // u64[8] device table of peer_mb_va[0..tp-1]
     opened_peers: Vec<CUdeviceptr>,
@@ -182,21 +186,25 @@ pub unsafe extern "C" fn ga100_turbo_create(
     let _ = (d.cuMemsetD32_v2)(ar_seq_va, 0, MAX_CTAS);
 
     let mut ar_mcta_seq_va: CUdeviceptr = 0;
-    if (d.cuMemAlloc_v2)(&mut ar_mcta_seq_va, MCTA_SEQ_COUNT * 4) != CUDA_SUCCESS {
+    if (d.cuMemAlloc_v2)(&mut ar_mcta_seq_va, 2 * MCTA_SEQ_COUNT * 4) != CUDA_SUCCESS {
         let _ = (d.cuMemFree_v2)(ar_seq_va);
         let _ = (d.cuModuleUnload)(module);
         return ptr::null_mut();
     }
-    let _ = (d.cuMemsetD32_v2)(ar_mcta_seq_va, 0, MCTA_SEQ_COUNT);
+    let _ = (d.cuMemsetD32_v2)(ar_mcta_seq_va, 0, 2 * MCTA_SEQ_COUNT);
+    let ar_mcta_seq_sys_va = ar_mcta_seq_va;
+    let ar_mcta_seq_p2p_va = ar_mcta_seq_va + (MCTA_SEQ_COUNT * 4) as u64;
 
     let mut ar_mcta_va: CUdeviceptr = 0;
-    if (d.cuMemAlloc_v2)(&mut ar_mcta_va, MCTA_SCRATCH_BYTES) != CUDA_SUCCESS {
+    if (d.cuMemAlloc_v2)(&mut ar_mcta_va, 2 * MCTA_SCRATCH_BYTES) != CUDA_SUCCESS {
         let _ = (d.cuMemFree_v2)(ar_mcta_seq_va);
         let _ = (d.cuMemFree_v2)(ar_seq_va);
         let _ = (d.cuModuleUnload)(module);
         return ptr::null_mut();
     }
-    let _ = (d.cuMemsetD32_v2)(ar_mcta_va, 0, MCTA_SCRATCH_BYTES / 4);
+    let _ = (d.cuMemsetD32_v2)(ar_mcta_va, 0, (2 * MCTA_SCRATCH_BYTES) / 4);
+    let ar_mcta_sys_va = ar_mcta_va;
+    let ar_mcta_p2p_va = ar_mcta_va + MCTA_SCRATCH_BYTES as u64;
 
     let mut shm_s0 = None;
     if is_s0_creator != 0 {
@@ -295,7 +303,11 @@ pub unsafe extern "C" fn ga100_turbo_create(
         ar_s1_va: 0,
         ar_seq_va,
         ar_mcta_seq_va,
+        ar_mcta_seq_sys_va,
+        ar_mcta_seq_p2p_va,
         ar_mcta_va,
+        ar_mcta_sys_va,
+        ar_mcta_p2p_va,
         my_mb_va,
         peer_table_va: 0,
         opened_peers: Vec::new(),
@@ -444,6 +456,22 @@ pub unsafe extern "C" fn ga100_turbo_set_mcta_mode(
     comm.mcta_ar = mcta_ar != 0;
 }
 
+/// Apply TP-wide negotiated minimum cooperative block capacities so every rank makes the
+/// exact same 8-CTA vs 1-CTA dispatch decision. Clamps against local hardware capacity.
+#[no_mangle]
+pub unsafe extern "C" fn ga100_turbo_set_coop_caps(
+    comm_ptr: *mut TurboComm,
+    max_coop_sys: u32,
+    max_coop_p2p: u32,
+) {
+    if comm_ptr.is_null() {
+        return;
+    }
+    let comm = &mut *comm_ptr;
+    comm.mcta_max_coop_blocks_sys = comm.mcta_max_coop_blocks_sys.min(max_coop_sys);
+    comm.mcta_max_coop_blocks_p2p = comm.mcta_max_coop_blocks_p2p.min(max_coop_p2p);
+}
+
 /// Query last dispatched fused AR+RMS kernel path and cooperative launch capacity.
 /// last_path_out: 0=none, 1=1cta_sysmem, 2=1cta_p2p, 3=mcta_sysmem, 4=mcta_p2p.
 #[no_mangle]
@@ -470,12 +498,14 @@ pub unsafe extern "C" fn ga100_turbo_get_dispatch_info(
 }
 
 /// Test helper: jump 8-CTA sequence counters, local partial-ss done_seq slots, and flag slots
-/// to `seq_val` (e.g. 0xFFFFFFF0) so callers can exercise 32-bit epoch rollover across wrap.
+/// independently for sysmem (`seq_sys`) and P2P (`seq_p2p`) domains so callers can exercise
+/// 32-bit epoch rollover and cross-transport domain independence.
 /// Callers must synchronize device and barrier all ranks before the next collective launch.
 #[no_mangle]
 pub unsafe extern "C" fn ga100_turbo_set_mcta_seq_for_test(
     comm_ptr: *mut TurboComm,
-    seq_val: u32,
+    seq_sys: u32,
+    seq_p2p: u32,
 ) -> c_int {
     if comm_ptr.is_null() {
         return -1;
@@ -485,42 +515,63 @@ pub unsafe extern "C" fn ga100_turbo_set_mcta_seq_for_test(
         Ok(x) => x,
         Err(_) => return -2,
     };
-    let rc = (d.cuMemsetD32_v2)(comm.ar_mcta_seq_va, seq_val, MCTA_SEQ_COUNT);
+
+    // 1. Sysmem transport domain
+    let rc = (d.cuMemsetD32_v2)(comm.ar_mcta_seq_sys_va, seq_sys, MCTA_SEQ_COUNT);
     if rc != CUDA_SUCCESS {
         return rc;
     }
-    let mut scratch = vec![0u32; MCTA_SCRATCH_BYTES / 4];
+    let mut scratch_sys = vec![0u32; MCTA_SCRATCH_BYTES / 4];
     for slot in 0..(MCTA_SCRATCH_BYTES / 64) {
-        scratch[slot * 16 + 1] = seq_val;
+        scratch_sys[slot * 16 + 1] = seq_sys;
     }
     let rc = (d.cuMemcpyHtoD_v2)(
-        comm.ar_mcta_va,
-        scratch.as_ptr() as *const c_void,
+        comm.ar_mcta_sys_va,
+        scratch_sys.as_ptr() as *const c_void,
         MCTA_SCRATCH_BYTES,
     );
     if rc != CUDA_SUCCESS {
         return rc;
     }
-    if comm.my_mb_va != 0 {
-        let rc = (d.cuMemsetD32_v2)(comm.my_mb_va + MCTA_FLAG_OFF, seq_val, MCTA_FLAG_BYTES / 4);
-        if rc != CUDA_SUCCESS {
-            return rc;
-        }
-    }
     if let Some(ref b) = comm.shm_s0 {
         if !b.host_ptr.is_null() {
             let dst = (b.host_ptr as *mut u8).add(MCTA_FLAG_OFF as usize) as *mut u32;
-            std::slice::from_raw_parts_mut(dst, MCTA_FLAG_BYTES / 4).fill(seq_val);
+            std::slice::from_raw_parts_mut(dst, MCTA_FLAG_BYTES / 4).fill(seq_sys);
         }
     }
     if comm.dual_numa {
         if let Some(ref b) = comm.shm_s1 {
             if !b.host_ptr.is_null() {
                 let dst = (b.host_ptr as *mut u8).add(MCTA_FLAG_OFF as usize) as *mut u32;
-                std::slice::from_raw_parts_mut(dst, MCTA_FLAG_BYTES / 4).fill(seq_val);
+                std::slice::from_raw_parts_mut(dst, MCTA_FLAG_BYTES / 4).fill(seq_sys);
             }
         }
     }
+
+    // 2. BAR1 P2P transport domain
+    let rc = (d.cuMemsetD32_v2)(comm.ar_mcta_seq_p2p_va, seq_p2p, MCTA_SEQ_COUNT);
+    if rc != CUDA_SUCCESS {
+        return rc;
+    }
+    let mut scratch_p2p = vec![0u32; MCTA_SCRATCH_BYTES / 4];
+    for slot in 0..(MCTA_SCRATCH_BYTES / 64) {
+        scratch_p2p[slot * 16 + 1] = seq_p2p;
+    }
+    let rc = (d.cuMemcpyHtoD_v2)(
+        comm.ar_mcta_p2p_va,
+        scratch_p2p.as_ptr() as *const c_void,
+        MCTA_SCRATCH_BYTES,
+    );
+    if rc != CUDA_SUCCESS {
+        return rc;
+    }
+    if comm.my_mb_va != 0 {
+        let rc = (d.cuMemsetD32_v2)(comm.my_mb_va + MCTA_FLAG_OFF, seq_p2p, MCTA_FLAG_BYTES / 4);
+        if rc != CUDA_SUCCESS {
+            return rc;
+        }
+    }
+
     std::sync::atomic::fence(Ordering::SeqCst);
     0
 }
@@ -693,10 +744,10 @@ pub unsafe extern "C" fn ga100_turbo_fused_ar_rms_bf16(
         let total_vecs = dim / 8;
         let mut p_qvecs = total_vecs / MCTA_CTAS;
         let mut p_rvecs = total_vecs % MCTA_CTAS;
-        let mut p_mseq = comm.ar_mcta_seq_va;
-        let mut p_mcta = comm.ar_mcta_va;
 
         if use_p2p {
+            let mut p_mseq = comm.ar_mcta_seq_p2p_va;
+            let mut p_mcta = comm.ar_mcta_p2p_va;
             let mut p_ptbl = comm.peer_table_va;
             let mut p_mymb = comm.my_mb_va;
             let mut args: [*mut c_void; 16] = [
@@ -728,6 +779,8 @@ pub unsafe extern "C" fn ga100_turbo_fused_ar_rms_bf16(
             );
         }
 
+        let mut p_mseq = comm.ar_mcta_seq_sys_va;
+        let mut p_mcta = comm.ar_mcta_sys_va;
         let mut p_s0 = comm.ar_s0_va;
         let mut p_s1 = comm.ar_s1_va;
         let mut p_nmask = comm.numa_mask;

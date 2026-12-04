@@ -163,6 +163,17 @@ class Ga100TurboAllReduce:
         eager_pref = os.environ.get("VLLM_GA100_TURBO_EAGER_FUSE", "0").strip().lower()
         mcta_fused = eager_pref not in ("0", "false", "no", "off", "", "1cta", "single")
         mcta_ar = os.environ.get("VLLM_GA100_TURBO_MCTA_AR", "0").strip().lower() in ("1", "true", "yes", "on", "multi")
+        _, local_coop_sys, local_coop_p2p = _C.get_dispatch_info(self.handle)
+        all_coop_caps: list = [None] * self.world_size
+        dist.all_gather_object(
+            all_coop_caps,
+            (int(local_coop_sys), int(local_coop_p2p)),
+            group=cpu_group,
+        )
+        self.coop_blocks_sys = min(c[0] for c in all_coop_caps)
+        self.coop_blocks_p2p = min(c[1] for c in all_coop_caps)
+        _C.set_coop_caps(self.handle, self.coop_blocks_sys, self.coop_blocks_p2p)
+
         _C.set_mcta_mode(self.handle, mcta_fused, mcta_ar)
         self.mcta_fused = mcta_fused
         self.mcta_ar = mcta_ar
@@ -212,12 +223,14 @@ class Ga100TurboAllReduce:
                 mode_dec = "Dual-NUMA-Sysmem" if dual_numa else "NUMA-Sysmem"
             mode_pre = "BAR1-P2P-PushOnly" if self.use_p2p_prefill else ("Dual-NUMA-Hier64" if dual_numa else "NUMA-Hier64")
             logger.info(
-                "[ga100_turbo] ACTIVE TP%d | decode=%s | prefill=%s | mcta_fused=%s | mcta_ar=%s | mixed_gpu=%s | phb=%s | numa_mask=0x%x | dev_ids=%s",
+                "[ga100_turbo] ACTIVE TP%d | decode=%s | prefill=%s | mcta_fused=%s | mcta_ar=%s | coop_blocks=(%d,%d) | mixed_gpu=%s | phb=%s | numa_mask=0x%x | dev_ids=%s",
                 self.world_size,
                 mode_dec,
                 mode_pre,
                 self.mcta_fused,
                 self.mcta_ar,
+                self.coop_blocks_sys,
+                self.coop_blocks_p2p,
                 is_mixed_gpu,
                 all_same_phb,
                 numa_mask,
