@@ -160,6 +160,12 @@ class Ga100TurboAllReduce:
             or (self.world_size == 4 and not dual_numa)
             or (self.world_size == 8 and dual_numa and numa_mask == 0xF0)
         )
+        eager_pref = os.environ.get("VLLM_GA100_TURBO_EAGER_FUSE", "0").strip().lower()
+        mcta_fused = eager_pref not in ("0", "false", "no", "off", "", "1cta", "single")
+        mcta_ar = os.environ.get("VLLM_GA100_TURBO_MCTA_AR", "0").strip().lower() in ("1", "true", "yes", "on", "multi")
+        _C.set_mcta_mode(self.handle, mcta_fused, mcta_ar)
+        self.mcta_fused = mcta_fused
+        self.mcta_ar = mcta_ar
         self.p2p_decode_max = p2p_decode_max
         self.use_p2p_prefill = want_p2p_prefill
         self.dual_numa = dual_numa
@@ -206,10 +212,12 @@ class Ga100TurboAllReduce:
                 mode_dec = "Dual-NUMA-Sysmem" if dual_numa else "NUMA-Sysmem"
             mode_pre = "BAR1-P2P-PushOnly" if self.use_p2p_prefill else ("Dual-NUMA-Hier64" if dual_numa else "NUMA-Hier64")
             logger.info(
-                "[ga100_turbo] ACTIVE TP%d | decode=%s | prefill=%s | mixed_gpu=%s | phb=%s | numa_mask=0x%x | dev_ids=%s",
+                "[ga100_turbo] ACTIVE TP%d | decode=%s | prefill=%s | mcta_fused=%s | mcta_ar=%s | mixed_gpu=%s | phb=%s | numa_mask=0x%x | dev_ids=%s",
                 self.world_size,
                 mode_dec,
                 mode_pre,
+                self.mcta_fused,
+                self.mcta_ar,
                 is_mixed_gpu,
                 all_same_phb,
                 numa_mask,

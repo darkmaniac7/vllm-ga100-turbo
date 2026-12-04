@@ -35,6 +35,7 @@ int ga100_turbo_connect(
     uint32_t enable_p2p_prefill);
 
 void ga100_turbo_set_p2p_mode(void* comm_ptr, uint32_t p2p_decode_max_tokens, uint32_t use_p2p_prefill);
+void ga100_turbo_set_mcta_mode(void* comm_ptr, uint32_t mcta_fused, uint32_t mcta_ar);
 
 int ga100_turbo_allreduce_bf16(
     void* comm_ptr, uint64_t src_va, uint64_t dst_va, uint32_t num_tokens, uint32_t dim, void* stream);
@@ -112,7 +113,7 @@ extern "C" void launch_ga100_moe_decode_v3(
 extern "C" void launch_ga100_q8_shared_expert(
     const void* X, const void* Q_gu, const void* S_gu, const void* W_sg,
     const void* Q_dn, const void* S_dn, void* Mid, void* Sg, void* Y,
-    int B, int K, int M, cudaStream_t stream);
+    int B, int K, int M, float swiglu_limit, cudaStream_t stream);
 
 extern "C" void launch_ga100_topk8_256_softmax(
     const void* gating, void* topk_weights, void* topk_ids, int B, int renormalize, cudaStream_t stream);
@@ -127,6 +128,10 @@ extern "C" void launch_ga100_q6_gemv(
 extern "C" void launch_ga100_q8_gemv(
     const void* X, const void* Q, const void* S, const void* bias, void* Y,
     int B, int K, int N, int rows_per_cta, cudaStream_t stream);
+
+extern "C" void launch_ga100_q8_gemv_split2(
+    const void* X, const void* Q, const void* S, void* Y1, void* Y2,
+    int B, int K, int N_total, int N1, int rows_per_cta, cudaStream_t stream);
 } // namespace ga100_turbo
 
 static void* g_active_tp_comm = nullptr;
@@ -208,6 +213,11 @@ static void connect_comm(
 static void set_p2p_mode(int64_t handle, int64_t p2p_decode_max_tokens, bool prefill_p2p) {
     ga100_turbo_set_p2p_mode(
         reinterpret_cast<void*>(handle), static_cast<uint32_t>(p2p_decode_max_tokens), prefill_p2p ? 1u : 0u);
+}
+
+static void set_mcta_mode(int64_t handle, bool mcta_fused, bool mcta_ar) {
+    ga100_turbo_set_mcta_mode(
+        reinterpret_cast<void*>(handle), mcta_fused ? 1u : 0u, mcta_ar ? 1u : 0u);
 }
 
 static void destroy_comm(int64_t handle) {
@@ -394,6 +404,78 @@ static std::tuple<torch::Tensor, torch::Tensor> fused_ar_rms_bf16_op(
     return {norm_out, ar_out};
 }
 
+static std::tuple<torch::Tensor, torch::Tensor> fused_ar_add_rms_mcta_bf16_op(
+    const torch::Tensor& input,
+    const torch::Tensor& residual,
+    const torch::Tensor& weight,
+    double eps,
+    bool gemma_plus1) {
+    TORCH_CHECK(g_active_tp_comm != nullptr, "ga100_turbo active TP comm not initialized");
+    auto inp = input.is_contiguous() ? input : input.contiguous();
+    auto w = weight.is_contiguous() ? weight : weight.contiguous();
+    const int64_t numel = inp.numel();
+    if (numel == 0) return {torch::empty_like(inp), residual.clone()};
+
+    uint32_t dim = static_cast<uint32_t>(inp.size(-1));
+    uint32_t num_tokens = static_cast<uint32_t>(numel / dim);
+
+    if (num_tokens <= 16 && dim <= 8192 && (dim & 7) == 0) {
+        auto res_out = residual.is_contiguous() ? residual.clone() : residual.contiguous();
+        auto norm_out = torch::empty_like(inp);
+        void* stream = reinterpret_cast<void*>(c10::cuda::getCurrentCUDAStream(inp.get_device()).stream());
+        uint32_t flags = 3u | 16u | (gemma_plus1 ? 4u : 0u);
+        int rc = ga100_turbo_fused_ar_rms_bf16(
+            g_active_tp_comm,
+            reinterpret_cast<uint64_t>(inp.data_ptr()),
+            reinterpret_cast<uint64_t>(norm_out.data_ptr()),
+            reinterpret_cast<uint64_t>(res_out.data_ptr()),
+            reinterpret_cast<uint64_t>(w.data_ptr()),
+            num_tokens,
+            dim,
+            flags,
+            static_cast<float>(eps),
+            stream);
+        TORCH_CHECK(rc == 0, "ga100_turbo_fused_ar_rms_bf16 (mcta) failed rc=", rc);
+        return {norm_out, res_out};
+    }
+    return fused_ar_add_rms_bf16_op(input, residual, weight, eps, gemma_plus1);
+}
+
+static std::tuple<torch::Tensor, torch::Tensor> fused_ar_add_rms_mcta_inplace_bf16_op(
+    torch::Tensor input,
+    torch::Tensor residual,
+    const torch::Tensor& weight,
+    double eps,
+    bool gemma_plus1) {
+    TORCH_CHECK(g_active_tp_comm != nullptr, "ga100_turbo active TP comm not initialized");
+    auto inp = input.is_contiguous() ? input : input.contiguous();
+    auto w = weight.is_contiguous() ? weight : weight.contiguous();
+    const int64_t numel = inp.numel();
+    if (numel == 0) return {inp, residual};
+
+    uint32_t dim = static_cast<uint32_t>(inp.size(-1));
+    uint32_t num_tokens = static_cast<uint32_t>(numel / dim);
+
+    if (num_tokens <= 16 && dim <= 8192 && (dim & 7) == 0 && residual.is_contiguous()) {
+        void* stream = reinterpret_cast<void*>(c10::cuda::getCurrentCUDAStream(inp.get_device()).stream());
+        uint32_t flags = 3u | 16u | (gemma_plus1 ? 4u : 0u);
+        int rc = ga100_turbo_fused_ar_rms_bf16(
+            g_active_tp_comm,
+            reinterpret_cast<uint64_t>(inp.data_ptr()),
+            reinterpret_cast<uint64_t>(inp.data_ptr()),
+            reinterpret_cast<uint64_t>(residual.data_ptr()),
+            reinterpret_cast<uint64_t>(w.data_ptr()),
+            num_tokens,
+            dim,
+            flags,
+            static_cast<float>(eps),
+            stream);
+        TORCH_CHECK(rc == 0, "ga100_turbo_fused_ar_rms_bf16 (mcta inplace) failed rc=", rc);
+        return {inp, residual};
+    }
+    return fused_ar_add_rms_inplace_bf16_op(input, residual, weight, eps, gemma_plus1);
+}
+
 static void marlin_moe_decode_bf16_op(
     const torch::Tensor& hidden_states,
     const torch::Tensor& w1,
@@ -510,6 +592,30 @@ static torch::Tensor q8_gemv_op(
     return out;
 }
 
+static std::tuple<torch::Tensor, torch::Tensor> q8_gemv_split2_op(
+    const torch::Tensor& x, const torch::Tensor& q, const torch::Tensor& sc,
+    int64_t n1, int64_t rows_per_cta) {
+    auto xc = x.is_contiguous() ? x : x.contiguous();
+    const int K = static_cast<int>(xc.size(-1));
+    const int B = static_cast<int>(xc.numel() / K);
+    const int N_total = static_cast<int>(q.size(0));
+    const int N1 = static_cast<int>(n1);
+    const int N2 = N_total - N1;
+    TORCH_CHECK(B >= 1 && B <= 8, "q8_gemv_split2: 1 <= B <= 8");
+    TORCH_CHECK(N1 > 0 && N2 > 0, "q8_gemv_split2: invalid split n1=", n1, " N_total=", N_total);
+    auto out1_sizes = xc.sizes().vec();
+    out1_sizes.back() = N1;
+    auto out2_sizes = xc.sizes().vec();
+    out2_sizes.back() = N2;
+    auto y1 = torch::empty(out1_sizes, xc.options());
+    auto y2 = torch::empty(out2_sizes, xc.options());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(xc.get_device()).stream();
+    ga100_turbo::launch_ga100_q8_gemv_split2(
+        xc.data_ptr(), q.data_ptr(), sc.data_ptr(), y1.data_ptr(), y2.data_ptr(),
+        B, K, N_total, N1, static_cast<int>(rows_per_cta), stream);
+    return {y1, y2};
+}
+
 static void moe_decode_v2_op(
     const torch::Tensor& x, const torch::Tensor& w1, const torch::Tensor& s1,
     const torch::Tensor& w2, const torch::Tensor& s2, const torch::Tensor& ids, const torch::Tensor& wts,
@@ -552,20 +658,25 @@ static void moe_decode_v3_op(
 static torch::Tensor q8_shared_expert_op(
     const torch::Tensor& x, const torch::Tensor& q_gu, const torch::Tensor& s_gu,
     const c10::optional<torch::Tensor>& w_sg, const torch::Tensor& q_dn, const torch::Tensor& s_dn,
-    torch::Tensor mid, torch::Tensor sg) {
+    torch::Tensor mid, const c10::optional<torch::Tensor>& sg, double swiglu_limit) {
     auto xc = x.is_contiguous() ? x : x.contiguous();
     const int K = static_cast<int>(xc.size(-1));
     const int B = static_cast<int>(xc.numel() / K);
     const int M = static_cast<int>(q_dn.size(1));
+    TORCH_CHECK(B >= 1 && B <= 8, "q8_shared_expert: 1 <= B <= 8");
     auto out_sizes = xc.sizes().vec();
     out_sizes.back() = K;
     auto out = torch::empty(out_sizes, xc.options());
     const void* wsg_ptr = (w_sg.has_value() && w_sg.value().defined() && w_sg.value().numel() > 0)
                               ? w_sg.value().data_ptr() : nullptr;
+    void* sg_ptr = (sg.has_value() && sg.value().defined() && sg.value().numel() > 0)
+                       ? sg.value().data_ptr() : nullptr;
+    TORCH_CHECK(wsg_ptr == nullptr || sg_ptr != nullptr, "q8_shared_expert: sg scratch required when w_sg is set");
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(xc.get_device()).stream();
     ga100_turbo::launch_ga100_q8_shared_expert(
         xc.data_ptr(), q_gu.data_ptr(), s_gu.data_ptr(), wsg_ptr,
-        q_dn.data_ptr(), s_dn.data_ptr(), mid.data_ptr(), sg.data_ptr(), out.data_ptr(), B, K, M, stream);
+        q_dn.data_ptr(), s_dn.data_ptr(), mid.data_ptr(), sg_ptr, out.data_ptr(),
+        B, K, M, static_cast<float>(swiglu_limit), stream);
     return out;
 }
 
@@ -598,6 +709,7 @@ static torch::Tensor q6_gemv_op(
     const int K = static_cast<int>(xc.size(-1));
     const int B = static_cast<int>(xc.numel() / K);
     const int N = static_cast<int>(ql.size(0));
+    TORCH_CHECK(B >= 1 && B <= 8, "q6_gemv: 1 <= B <= 8");
     auto out_sizes = xc.sizes().vec();
     out_sizes.back() = N;
     auto out = torch::empty(out_sizes, xc.options());
@@ -615,16 +727,19 @@ TORCH_LIBRARY(ga100_turbo, m) {
     m.def("fused_ar_add_rms_bf16(Tensor input, Tensor residual, Tensor weight, float eps, bool gemma_plus1) -> (Tensor, Tensor)");
     m.def("fused_ar_rms_bf16(Tensor input, Tensor weight, float eps, bool gemma_plus1) -> (Tensor, Tensor)");
     m.def("fused_ar_add_rms_inplace_bf16(Tensor(a!) input, Tensor(b!) residual, Tensor weight, float eps, bool gemma_plus1) -> (Tensor(a!), Tensor(b!))");
+    m.def("fused_ar_add_rms_mcta_bf16(Tensor input, Tensor residual, Tensor weight, float eps, bool gemma_plus1) -> (Tensor, Tensor)");
+    m.def("fused_ar_add_rms_mcta_inplace_bf16(Tensor(a!) input, Tensor(b!) residual, Tensor weight, float eps, bool gemma_plus1) -> (Tensor(a!), Tensor(b!))");
     m.def("marlin_moe_decode_bf16(Tensor hidden_states, Tensor w1, Tensor w1_scale, Tensor w2, Tensor w2_scale, Tensor topk_ids, Tensor topk_weights, Tensor(a!) inter_buf, Tensor(b!) output, float swiglu_limit, bool mul_input_weight, bool mul_output_weight) -> ()");
     m.def("marlin_linear_decode_bf16(Tensor x, Tensor w, Tensor s, Tensor? bias) -> Tensor");
     m.def("bf16_gemv(Tensor x, Tensor w, Tensor? bias) -> Tensor");
     m.def("q8_quantize_weight(Tensor w) -> (Tensor, Tensor)");
     m.def("moe_decode_v2(Tensor x, Tensor w1, Tensor s1, Tensor w2, Tensor s2, Tensor ids, Tensor wts, Tensor(a!) gu_acc, Tensor(b!) out_acc, Tensor(c!) out, float swiglu_limit, bool mul_input_weight, bool mul_output_weight) -> ()");
     m.def("q8_gemv(Tensor x, Tensor q, Tensor s, Tensor? bias, int rows_per_cta) -> Tensor");
+    m.def("q8_gemv_split2(Tensor x, Tensor q, Tensor s, int n1, int rows_per_cta) -> (Tensor, Tensor)");
     m.def("topk8_256_softmax(Tensor gating, Tensor(a!) topk_weights, Tensor(b!) topk_ids, bool renormalize) -> ()");
     m.def("q6_quantize_weight(Tensor w) -> (Tensor, Tensor, Tensor)");
     m.def("q6_gemv(Tensor x, Tensor ql, Tensor qh, Tensor s, Tensor? bias, int rows_per_cta) -> Tensor");
-    m.def("q8_shared_expert(Tensor x, Tensor q_gu, Tensor s_gu, Tensor? w_sg, Tensor q_dn, Tensor s_dn, Tensor(a!) mid, Tensor(b!) sg) -> Tensor");
+    m.def("q8_shared_expert(Tensor x, Tensor q_gu, Tensor s_gu, Tensor? w_sg, Tensor q_dn, Tensor s_dn, Tensor(a!) mid, Tensor(b!)? sg=None, float swiglu_limit=0.0) -> Tensor");
     m.def("moe_decode_v3(Tensor x, Tensor w1, Tensor s1, Tensor w2, Tensor s2, Tensor ids, Tensor wts, Tensor(a!) gu_acc, Tensor(b!) inter_h, Tensor(c!) out_acc, Tensor(d!) out, float swiglu_limit, bool mul_input_weight, bool mul_output_weight, bool use_noatomic_w2) -> ()");
 }
 
@@ -633,12 +748,15 @@ TORCH_LIBRARY_IMPL(ga100_turbo, CUDA, m) {
     m.impl("fused_ar_add_rms_bf16", fused_ar_add_rms_bf16_op);
     m.impl("fused_ar_rms_bf16", fused_ar_rms_bf16_op);
     m.impl("fused_ar_add_rms_inplace_bf16", fused_ar_add_rms_inplace_bf16_op);
+    m.impl("fused_ar_add_rms_mcta_bf16", fused_ar_add_rms_mcta_bf16_op);
+    m.impl("fused_ar_add_rms_mcta_inplace_bf16", fused_ar_add_rms_mcta_inplace_bf16_op);
     m.impl("marlin_moe_decode_bf16", marlin_moe_decode_bf16_op);
     m.impl("marlin_linear_decode_bf16", marlin_linear_decode_bf16_op);
     m.impl("bf16_gemv", bf16_gemv_op);
     m.impl("q8_quantize_weight", q8_quantize_weight_op);
     m.impl("moe_decode_v2", moe_decode_v2_op);
     m.impl("q8_gemv", q8_gemv_op);
+    m.impl("q8_gemv_split2", q8_gemv_split2_op);
     m.impl("topk8_256_softmax", topk8_256_softmax_op);
     m.impl("q6_quantize_weight", q6_quantize_weight_op);
     m.impl("q6_gemv", q6_gemv_op);
@@ -651,6 +769,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("create_comm", &create_comm);
     m.def("connect_comm", &connect_comm);
     m.def("set_p2p_mode", &set_p2p_mode);
+    m.def("set_mcta_mode", &set_mcta_mode);
     m.def("destroy_comm", &destroy_comm);
     m.def("allreduce_bf16_with_handle", &allreduce_bf16_with_handle);
     m.def("fused_ar_add_rms_inplace_bf16", &fused_ar_add_rms_inplace_bf16_op);

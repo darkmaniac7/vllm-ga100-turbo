@@ -44,6 +44,26 @@ def register_fakes() -> None:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return inp, residual
 
+    @torch.library.register_fake("ga100_turbo::fused_ar_add_rms_mcta_bf16")
+    def _fake_fused_ar_add_rms_mcta_bf16(
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        gemma_plus1: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return torch.empty_like(inp), torch.empty_like(residual)
+
+    @torch.library.register_fake("ga100_turbo::fused_ar_add_rms_mcta_inplace_bf16")
+    def _fake_fused_ar_add_rms_mcta_inplace_bf16(
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        gemma_plus1: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return inp, residual
+
     @torch.library.register_fake("ga100_turbo::fused_ar_rms_bf16")
     def _fake_fused_ar_rms_bf16(
         inp: torch.Tensor,
@@ -76,12 +96,23 @@ def register_fakes() -> None:
         out_shape[-1] = q.shape[0]
         return torch.empty(out_shape, dtype=x.dtype, device=x.device)
 
+    @torch.library.register_fake("ga100_turbo::q8_gemv_split2")
+    def _fake_q8_gemv_split2(x, q, s, n1, rows_per_cta):
+        out1_shape = list(x.shape)
+        out1_shape[-1] = n1
+        out2_shape = list(x.shape)
+        out2_shape[-1] = q.shape[0] - n1
+        return (
+            torch.empty(out1_shape, dtype=x.dtype, device=x.device),
+            torch.empty(out2_shape, dtype=x.dtype, device=x.device),
+        )
+
     @torch.library.register_fake("ga100_turbo::moe_decode_v2")
     def _fake_moe_decode_v2(x, w1, s1, w2, s2, ids, wts, gu_acc, out_acc, out, swiglu_limit, mul_in, mul_out) -> None:
         return None
 
     @torch.library.register_fake("ga100_turbo::q8_shared_expert")
-    def _fake_q8_shared_expert(x, q_gu, s_gu, w_sg, q_dn, s_dn, mid, sg):
+    def _fake_q8_shared_expert(x, q_gu, s_gu, w_sg, q_dn, s_dn, mid, sg=None, swiglu_limit=0.0):
         return torch.empty_like(x)
 
     @torch.library.register_fake("ga100_turbo::moe_decode_v3")

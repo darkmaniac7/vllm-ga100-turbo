@@ -33,7 +33,7 @@ def main():
 
     # 1. Parity across decode (B=1, 4, 8, 16) and prefill (B=128, 512, 2048) x dim=(2048, 4096)
     torch.manual_seed(1234 + rank)
-    for dim in (2048, 4096):
+    for dim in (1536, 2048, 4096, 8192):
         for B in (1, 4, 8, 16, 128, 512, 2048):
             x = (torch.randn(B, dim, device=device, dtype=torch.bfloat16) * 0.25).contiguous()
             ref = x.float().clone()
@@ -74,6 +74,14 @@ def main():
                 err_rms2 = (rms_out2.float() - rms_ref2.float()).abs().max().item()
                 assert err_rms2 <= 0.0625, f"Fused nores fail B={B} dim={dim} gemma={gemma} err={err_rms2}"
 
+                # 8-CTA Cooperative Fused AR + Residual + RMSNorm (Std & Gemma +1)
+                rms_m, res_m = torch.ops.ga100_turbo.fused_ar_add_rms_mcta_bf16(x, res, w, 1e-6, gemma)
+                torch.cuda.synchronize(device)
+                err_res_m = (res_m.float() - res_ref.float()).abs().max().item()
+                err_rms_m = (rms_m.float() - rms_ref.float()).abs().max().item()
+                assert err_res_m <= 0.0625, f"MCTA Fused res fail B={B} dim={dim} gemma={gemma} err={err_res_m}"
+                assert err_rms_m <= 0.0625, f"MCTA Fused rms fail B={B} dim={dim} gemma={gemma} err={err_rms_m}"
+
     # 3. CUDA Graph Capture + 500 Replays Verification!
     x_g = torch.randn(1, 2048, device=device, dtype=torch.bfloat16) * 0.25
     res_g = torch.randn(1, 2048, device=device, dtype=torch.bfloat16) * 0.5
@@ -87,12 +95,14 @@ def main():
     with torch.cuda.stream(s):
         for _ in range(3):
             _ = torch.ops.ga100_turbo.fused_ar_add_rms_bf16(x_g, res_g, w_g, 1e-6, True)
+            _ = torch.ops.ga100_turbo.fused_ar_add_rms_mcta_bf16(x_g, res_g, w_g, 1e-6, True)
     torch.cuda.current_stream(device).wait_stream(s)
     torch.cuda.synchronize(device)
 
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g, stream=s):
         g_rms, g_res = torch.ops.ga100_turbo.fused_ar_add_rms_bf16(x_g, res_g, w_g, 1e-6, True)
+        g_rms_m, g_res_m = torch.ops.ga100_turbo.fused_ar_add_rms_mcta_bf16(x_g, res_g, w_g, 1e-6, True)
 
     dist.barrier()
     for _ in range(50):
@@ -106,6 +116,8 @@ def main():
     rms_ref = ref_rms(res_ref, w_g, 1e-6, True)
     err_g = (g_rms.float() - rms_ref.float()).abs().max().item()
     assert err_g <= 0.0625, f"CUDA Graph replay parity fail err={err_g}"
+    err_gm = (g_rms_m.float() - rms_ref.float()).abs().max().item()
+    assert err_gm <= 0.0625, f"CUDA Graph 8-CTA replay parity fail err={err_gm}"
 
     # 4. Head-to-head latency microbenchmark: NCCL vs GA100-Turbo (AR & Fused AR+Res+RMS)
     def bench(fn, iters=300, warmup=50):
@@ -142,7 +154,8 @@ def main():
         extra = ""
         if B <= 16:
             t_fused = bench(lambda: torch.ops.ga100_turbo.fused_ar_add_rms_bf16(x, res, w, 1e-6, True), iters=iters, warmup=10)
-            extra = f" | Fused_AR+Res+RMS={t_fused:6.1f} us ({t_nccl/t_fused:.2f}x vs NCCL AR alone)"
+            t_mcta = bench(lambda: torch.ops.ga100_turbo.fused_ar_add_rms_mcta_bf16(x, res, w, 1e-6, True), iters=iters, warmup=10)
+            extra = f" | 1CTA={t_fused:5.1f}us | 8CTA={t_mcta:5.1f}us ({t_nccl/t_mcta:.2f}x vs NCCL)"
         if rank == 0:
             print(f"  {label:28s} | NCCL={t_nccl:7.1f} us | Turbo_AR={t_turbo:6.1f} us ({t_nccl/t_turbo:4.2f}x){extra}")
 
