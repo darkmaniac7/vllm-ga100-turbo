@@ -98,6 +98,14 @@ All decode kernels were verified inside `torch.cuda.CUDAGraph` (never eager disp
 | `half2-LOP3` MoE v3 (Qwen3.5 TP4, zero-atomic) | `B=1, K=2048, N=128, top_k=8` | 32.4 | 11.5 | **2.81x** |
 | `half2-LOP3` MoE v3 (GLM-5.3 TP4) | `B=1, K=4096, N=512, top_k=8` | 51.3 | 27.8 | **1.84x** |
 
+## Turbo v4 Updates (B=1..8 Zero-Spill Kernels & 8-CTA Cooperative SASS AR)
+
+- **8-CTA Cooperative SM80 SASS Fused AllReduce + RMSNorm (`VLLM_GA100_TURBO_MCTA_AR=1`):** Adds `ga100_ar_mcta_sysmem_bf16` and `ga100_ar_mcta_p2p_bf16` with TP-wide cooperative occupancy negotiation, wrap-safe per-transport epoch sequence domains, and RNE residual parity (`VLLM_GA100_TURBO_MCTA_AR=0` remains the default so 1-CTA sysmem stays selected at `B=4..8` on PCIe quads).
+- **Zero-Spill `B=1..8` Decode Kernels:** Extends FP16-scale `Q8_0` dense/LM-head GEMV (`VLLM_GA100_TURBO_Q8_MAX_B=8`) and `half2-LOP3` Marlin MoE v3 (`VLLM_GA100_TURBO_MOE_MAX_B=8`) across `B=1..8`, adds Qwen3.5 GDN split-2 decode fusion (`VLLM_GA100_TURBO_GDN_FUSE=1`), adds GLM-5.3 `clamp_limit` and ungated shared-expert MLP support, and guards LoRA and vLLM 0.32/0.34 paths.
+- **4x A100 80 GB PCIe Verification (`tests/test_sm80_allreduce_parity.py`, `tests/test_sm80_decode_kernels.py`):**
+  - 4-GPU all-reduce parity (cancellation, dynamic CUDA Graph replay, dual-domain epoch wrap): `4.20x-4.81x` vs PyNCCL at `B=1`, `2.76x-3.90x` at `B=4`, `1.81x` at `B=8` (zero errors, zero Xids).
+  - Single-GPU decode kernels on A100 80 GB PCIe: `half2-LOP3` MoE v3 up to `14.65x`, Marlin W4A16 `2.16x`, BF16 skinny GEMV `1.97x`, `Q8_0` LM head `1.95x`, and GDN split-2 `1.53x` (zero errors).
+
 ## Building
 
 Prerequisites: CUDA Toolkit (`nvcc`, `nvdisasm` with `sm_80`), `nasm`, Rust (`cargo`), Python 3.10+, and PyTorch matching your target vLLM container or virtualenv.
@@ -161,14 +169,19 @@ vllm serve Qwen/Qwen3.5-35B-A3B-GPTQ-Int4 \
 | Variable | Default | Description |
 |---|---:|---|
 | `VLLM_GA100_TURBO` | `0` | Master plugin enable (`1` activates collectives and default decode hooks). |
-| `VLLM_GA100_TURBO_Q8_DENSE` | `0` | Quantize BF16 dense projections and LM head on load to FP16-scale `Q8_0` DP4A GEMV (`B<=4`). |
+| `VLLM_GA100_TURBO_Q8_DENSE` | `0` | Quantize BF16 dense projections and LM head on load to FP16-scale `Q8_0` DP4A GEMV (`B<=VLLM_GA100_TURBO_Q8_MAX_B`). |
+| `VLLM_GA100_TURBO_Q8_MAX_B` | `8` | Maximum token batch size routed to `Q8_0` DP4A dense and LM-head GEMV (`1..8`). |
+| `VLLM_GA100_TURBO_Q8_ALL_SHAPES` | `1` | Enable `Q8_0` quantization across all eligible linear projection shapes. |
 | `VLLM_GA100_TURBO_SHARED_FUSE` | `1` | Enable fused 2-launch Q8 shared-expert MLP (requires `VLLM_GA100_TURBO_Q8_DENSE=1`). |
+| `VLLM_GA100_TURBO_GDN_FUSE` | `1` | Enable Qwen3.5 GDN split-2 decode projection fusion. |
 | `VLLM_GA100_TURBO_MARLIN_MOE` | `0` | Enable `half2-LOP3` SM80 W4A16 Marlin MoE v3 decode kernel (`B<=VLLM_GA100_TURBO_MOE_MAX_B`). |
-| `VLLM_GA100_TURBO_MOE_MAX_B` | `4` | Maximum token batch size routed to MoE v3 decode kernel. |
+| `VLLM_GA100_TURBO_MOE_MAX_B` | `8` | Maximum token batch size routed to MoE v3 decode kernel (`1..16`). |
+| `VLLM_GA100_TURBO_MOE_NOATOMIC` | `auto` | Control zero-atomic vs split-K atomic MoE v3 `w2` reduction (`auto`, `1`, `0`). |
 | `VLLM_GA100_TURBO_BF16_GEMV` | `1` | Enable BF16 skinny decode GEMV (`N<=64` at `B=2..4`, all `N<=16384` at `B=1` when `Q8_0` is off). |
 | `VLLM_GA100_TURBO_MAX_AR_TOKENS` | `auto` | Max decode tokens handled by SASS all-reduce before delegating to the fallback backend (`2` recommended when paired with FlashInfer PCIe IPC). |
 | `VLLM_GA100_TURBO_TRANSPORT` | `auto` | Collective transport override (`auto`, `p2p`, `sysmem`). Mixed-GPU groups force `sysmem` automatically. |
-| `VLLM_GA100_TURBO_EAGER_FUSE` | `0` | Eager 1-CTA fused AR + Gemma RMSNorm (`0` recommended on TP4 so multi-CTA SASS AR pairs with FlashInfer RMSNorm). |
+| `VLLM_GA100_TURBO_MCTA_AR` | `0` | Opt-in 8-CTA cooperative SM80 SASS all-reduce (`0` keeps 1-CTA sysmem for `B=4..8` PCIe quads). |
+| `VLLM_GA100_TURBO_EAGER_FUSE` | `0` | Eager 1-CTA fused AR + Gemma RMSNorm (`0` recommended on TP4 so standalone SASS AR pairs with FlashInfer RMSNorm). |
 | `VLLM_GA100_TURBO_FUSE_RMS` | `1` | Register SM80 Inductor AR + RMSNorm fusion pass when `torch.compile` fusion is enabled. |
 
 ## Verification & Tests
