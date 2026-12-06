@@ -19,6 +19,7 @@ PCIe-only GA100 rigs without NVLink lose substantial throughput in stock vLLM ac
 | **SM80 SASS Collectives** | `sass/ga100_turbo_allreduce.asm`, `tools/pack_sm80_cubin.py` | 2,930 verified SM80 SASS instruction slots (0 hazards via `nvdisasm` + hazard checker) packed into a standalone SM80 `.cubin`: Push-Only BAR1 P2P (TP2 PHB), Hybrid P2P + Auto-NUMA Sysmem (TP4), Dual-NUMA Sysmem (TP8), `NUMA-Hier64` prefill all-reduce, 8-CTA cooperative AR, and fused 1-shot AR + RMSNorm (standard and Gemma `1+w`). |
 | **Contention-Free FP32-Exact BAR1 P2P Ring Collectives** | `csrc/ga100_p2p_ring_ar.cu`, `vllm_ga100_turbo/kimi.py` | Zero-grid-barrier, 3-stage lock-free CUDA-Graph-safe BAR1 P2P kernels (`RD_FP32`, `RingFID_FP32`, `Hier2D_FP32`) ordered by `(numa, root_hash, bdf)` so each GPU writes to a single peer per step, preventing multi-NBIO PCIe posted-write credit collapse while keeping IEEE-754 FP32 accumulation exact (`0` diffs vs FP32 reference). |
 | **Fused RingFID_FP32 + Residual Add + RMSNorm** | `csrc/ga100_p2p_ring_ar.cu` | Row-parallel 1-CTA/row BAR1 P2P FP32-exact Ring AllReduce fused with in-place residual add and zero-HBM-reread shared-memory RMSNorm (standard and Gemma `1+w`, CUDA-Graph-safe), `1.13x-1.28x` faster than separate `RingFID_FP32` + vLLM CUDA `fused_add_rms_norm` on single-socket TP4 (`4x7168`: `25.63 -> 20.77 us`). |
+| **SM80/SM120 CUDA Prefill MQA Logits** | `csrc/ga100_dsa_prefill_mqa.cu`, `vllm_ga100_turbo/dsa_indexer.py` | 1-warp-per-row 32-head register-pinned `Q` + double-buffered XOR-swizzled `K` (`2x` `ldmatrix.x4` SMEM reuse, zero `sh_red`, coalesced `float2` stores, 0 register spills on SM80). Replaces Triton `_mqa_logits_kernel` at `1.43x-1.49x` (`229.3 TFLOP/s`) on A100 80 GB PCIe and `1.16x-1.31x` (`409.2 TFLOP/s`) on RTX PRO 6000 Blackwell (`max_diff = 3.8e-6`, `100%` top-2048 recall). |
 | **SM80 CUDA DSA Sparse Indexer** | `csrc/ga100_dsa_indexer.cu`, `vllm_ga100_turbo/dsa_indexer.py` | Register-pinned `Q` + double-buffered 128-bit `cp.async` XOR-swizzled `K` pages + `ldmatrix.x4` + inline `e4m3 -> bf16` PTX + `mma.sync.m16n8k16` FP8 paged MQA logits with exact `kRowsPerCta` specialization (`1..8`, single K-cache pass up to `next_n=8`, zero `NEXT_N_P2` padding waste, strided BLHNC support) and an exact page-pruned radix Top-K kernel. Up to `4.56x` faster logits (`3.64x` full indexer) vs native multi-row Triton `RAW_K=1` (`[1, next_n, H, D]`) on A100 80 GB PCIe (engines using flattened `[rows, 1, H, D]` Triton stay on stock `RAW_K=1` by default). |
 | **Rust Runtime** | `rust/ga100_turbo_rt/` | `libga100_turbo_rt.so` embeds the verified SM80 `.cubin`, probes PCIe switch/NUMA topology and PCI device IDs via sysfs, manages pinned NUMA-local shared memory (`mbind`), and enforces a **Mixed-GPU Device-ID Safety Guard** that automatically blocks direct BAR1 P2P whenever distinct GA100 PCI device IDs share a TP group (zero Xids on mixed A100 + CMP rigs). |
 | **FP16-Scale `Q8_0` DP4A Dense + LM-Head GEMV** | `csrc/ga100_q8_gemv.cu` | On-load symmetric int8 quantization (32-element blocks, FP16 block scales, `34 B / 32 weights`) with a vectorized activation-quantization prologue and DP4A inner loop. Hits `1.95 TB/s` (97% of CMP 170HX HBM2e peak) on the Qwen3.5 LM head (`292.4 us`, `1.73x` vs BF16 cuBLAS) and `2.30x` on QKVZ TP1 (`14.58 us`). |
@@ -132,6 +133,22 @@ All decode kernels were verified inside `torch.cuda.CUDAGraph` (never eager disp
 
 - **Standard `VLLM_GA100_TURBO=1` TP4 Speedups (4x A100 80 GB PCIe, `test_sm80_allreduce_parity.py`):** Automatically uses BAR1 P2P Ring on homogeneous single-socket quads (`VLLM_GA100_TURBO_P2P_RING=1`), reaching **`10.3 us`** (`7.16x` vs NCCL) at `B=1 dim=2048`, **`10.7 us`** (`8.40x`) at `B=1 dim=4096`, **`12.0 us`** (`6.04x` vs NCCL, `2.09x` vs v4 sysmem) at `B=4 dim=2048`, **`18.9 us`** (`6.22x` vs NCCL, `1.65x` vs v4) at `B=4 dim=4096`, and **`22.8 us`** (`3.93x` vs NCCL, `1.97x` vs v4) at `B=8 dim=4096`.
 - **Open-Source Driver Parity:** Verified end-to-end on both proprietary NVIDIA drivers and the open-source Rust kernel driver ([nvdriver](https://github.com/darkmaniac7/nvdriver-ga100-cmp) `nvidia_rs.ko`) on 8x A100 80 GB PCIe (`11.06 us` at `1x3584`, `16.64 us` at `4x3584`, `21.35 us` at `4x7168`, `32.87 us` at `12x7168`, zero Xids).
+
+### SM80 / SM120 CUDA Prefill MQA Logits (`v5.3`)
+
+- **Register-Pinned 1-Warp-Per-Row FP8 Prefill MQA Logits (`csrc/ga100_dsa_prefill_mqa.cu`):**
+  - Each warp owns all 32 heads (`2` `m16` tiles) of one query row pinned in registers (`0` register spills on SM80, `16` query rows per CTA = `8x` less K-cache read traffic than Triton `BLOCK_M=2`), reusing every `ldmatrix.x4` load of K across 4 `mma.sync.m16n8k16` instructions (`2x` SMEM reuse), reducing all 32 heads in warp registers with zero shared-memory epilogue buffer, and writing coalesced `float2` logits with on-device `[ks, ke)` causal tile skipping.
+  - Supports `(H, D)` in `{(32, 128), (64, 128), (16, 128), (32, 64), (16, 64)}` across both SM80 (A100 / CMP 170HX) and SM120 (RTX PRO 6000 Blackwell). Disable with `VLLM_GA100_TURBO_PREFILL_MQA=0`.
+  - Exact numerical parity: `max_diff = 3.815e-6` vs FP32 Torch reference and Triton `_mqa_logits_kernel`, `100.0%` top-2048 recall on 32K prefill.
+
+| GPU | Shape (`H=32, D=128`) | Stock Triton (`ms`) | **CUDA `1W_BM16_BN64` (`ms`)** | Throughput | Speedup |
+|---|---|---:|---:|---:|---:|
+| A100 80 GB PCIe (SM80) | `32K` (`M=1536, N=32768`) | 2.656 | **1.837** | **224.4 TFLOP/s** | **1.45x** |
+| A100 80 GB PCIe (SM80) | `128K` (`M=768, N=129024`) | 5.266 | **3.541** | **229.3 TFLOP/s** | **1.49x** |
+| A100 80 GB PCIe (SM80) | `380K` (`M=340, N=380000`) | 7.002 | **4.895** | **216.2 TFLOP/s** | **1.43x** |
+| RTX PRO 6000 Blackwell (SM120) | `32K` (`M=1536, N=32768`) | 1.249 | **1.081** | **381.5 TFLOP/s** | **1.16x** |
+| RTX PRO 6000 Blackwell (SM120) | `128K` (`M=768, N=129024`) | 3.375 | **2.573** | **315.4 TFLOP/s** | **1.31x** |
+| RTX PRO 6000 Blackwell (SM120) | `380K` (`M=340, N=380000`) | 3.277 | **2.587** | **409.2 TFLOP/s** | **1.27x** |
 
 ### SM80 CUDA DSA Sparse Indexer & Fused RingFID + RMSNorm (`v5.1`)
 

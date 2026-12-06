@@ -306,6 +306,22 @@ def install_kimi_dsa_indexer_hook() -> bool:
                 )
 
             triton_mqa.fp8_paged_mqa_logits_triton = turbo_triton_mqa
+
+            if hasattr(triton_mqa, "fp8_mqa_logits_triton"):
+                orig_prefill_mqa = triton_mqa.fp8_mqa_logits_triton
+
+                def turbo_prefill_mqa(
+                    q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, **kwargs
+                ):
+                    if _can_use_cuda_prefill_mqa(q, kv):
+                        return fp8_prefill_mqa_logits_fast(
+                            q, kv, weights, cu_seqlen_ks, cu_seqlen_ke
+                        )
+                    return orig_prefill_mqa(
+                        q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, **kwargs
+                    )
+
+                triton_mqa.fp8_mqa_logits_triton = turbo_prefill_mqa
             triton_mqa._ga100_turbo_dsa_installed = True
             installed_any = True
             logger.info("[ga100_turbo.dsa] Installed SM80 CUDA MQA logits on sm80.triton_mqa_logits")
@@ -363,3 +379,43 @@ def dsa_paged_mqa_topk_fast(
             logits, pmax, pmin, ctx.reshape(-1), out_indices, int(topk),
         )
     return logits
+
+
+_PREFILL_SUPPORTED_SHAPES = {(32, 128), (64, 128), (16, 128), (32, 64), (16, 64)}
+
+
+def _can_use_cuda_prefill_mqa(q: torch.Tensor, kv: tuple[torch.Tensor, torch.Tensor]) -> bool:
+    if os.environ.get("VLLM_GA100_TURBO_PREFILL_MQA", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
+    if not isinstance(kv, (tuple, list)) or len(kv) != 2:
+        return False
+    k_fp8, k_scale = kv
+    if not q.is_cuda or not k_fp8.is_cuda or not k_scale.is_cuda:
+        return False
+    if q.dim() != 3 or k_fp8.dim() != 2:
+        return False
+    _, H, D = q.shape
+    if (int(H), int(D)) not in _PREFILL_SUPPORTED_SHAPES:
+        return False
+    if int(k_fp8.shape[1]) != int(D) or q.stride(2) != 1:
+        return False
+    return True
+
+
+def fp8_prefill_mqa_logits_fast(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    tiles_per_prog: int = 0,
+    variant: int = 0,
+) -> torch.Tensor:
+    k_fp8, k_scale = kv
+    q_u8 = q.view(torch.uint8) if q.dtype != torch.uint8 else q
+    k_u8 = k_fp8.view(torch.uint8) if k_fp8.dtype != torch.uint8 else k_fp8
+    num_sms = int(torch.cuda.get_device_properties(q_u8.device).multi_processor_count)
+    return torch.ops.ga100_turbo.fp8_prefill_mqa_logits(
+        q_u8, k_u8, k_scale, weights, cu_seqlen_ks, cu_seqlen_ke,
+        int(tiles_per_prog), int(variant), num_sms,
+    )

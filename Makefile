@@ -10,7 +10,7 @@ CUDA_HOME ?= /usr/local/cuda
 
 BUILD     := build
 SITE      := $(BUILD)/site/vllm_ga100_turbo
-CU_SRCS   := csrc/ga100_bf16_gemv.cu csrc/ga100_marlin_moe_decode.cu csrc/ga100_q8_gemv.cu csrc/ga100_v4_decode.cu csrc/ga100_p2p_ring_ar.cu csrc/ga100_dsa_indexer.cu
+CU_SRCS   := csrc/ga100_bf16_gemv.cu csrc/ga100_marlin_moe_decode.cu csrc/ga100_q8_gemv.cu csrc/ga100_v4_decode.cu csrc/ga100_p2p_ring_ar.cu csrc/ga100_dsa_indexer.cu csrc/ga100_dsa_prefill_mqa.cu
 CU_OBJS   := $(patsubst csrc/%.cu,$(BUILD)/%.o,$(CU_SRCS))
 
 .PHONY: all sass rust cuda ext-local ext-docker site clean verify-sass
@@ -47,6 +47,9 @@ rust: $(BUILD)/libga100_turbo_rt.so
 
 $(BUILD)/ga100_dsa_indexer.o: csrc/ga100_dsa_indexer.cu | $(BUILD)
 	$(NVCC) -O3 -std=c++17 -arch=sm_80 -Xcompiler -fPIC -c $< -o $@
+
+$(BUILD)/ga100_dsa_prefill_mqa.o: csrc/ga100_dsa_prefill_mqa.cu | $(BUILD)
+	$(NVCC) -O3 -std=c++17 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_120,code=sm_120 -Xcompiler -fPIC -c $< -o $@
 
 $(BUILD)/%.o: csrc/%.cu | $(BUILD)
 	$(NVCC) -O3 --use_fast_math -arch=sm_80 -Xcompiler -fPIC -c $< -o $@

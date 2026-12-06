@@ -63,6 +63,20 @@ def register_fakes() -> None:
             pmin = torch.empty((0, 0), dtype=torch.float32, device=q.device)
         return logits, pmax, pmin
 
+    @torch.library.register_fake("ga100_turbo::fp8_prefill_mqa_logits")
+    def _fake_fp8_prefill_mqa_logits(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        k_scale: torch.Tensor,
+        weights: torch.Tensor,
+        cu_seqlen_ks: torch.Tensor,
+        cu_seqlen_ke: torch.Tensor,
+        tiles_per_prog: int,
+        variant: int,
+        num_sms: int,
+    ) -> torch.Tensor:
+        return torch.empty((int(q.shape[0]), int(k.shape[0])), dtype=torch.float32, device=q.device)
+
     @torch.library.register_fake("ga100_turbo::dsa_block_pruned_topk")
     def _fake_dsa_block_pruned_topk(
         logits: torch.Tensor,
