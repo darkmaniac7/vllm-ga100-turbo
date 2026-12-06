@@ -137,7 +137,7 @@ All decode kernels were verified inside `torch.cuda.CUDAGraph` (never eager disp
 
 - **SM80 CUDA FP8 Paged MQA Logits (`VLLM_GA100_TURBO=dsa` or `VLLM_GA100_TURBO=kimi` + `VLLM_GA100_TURBO_DSA_INDEXER=1`):**
   - Accelerates native multi-row (`[B, next_n, H, D]`, `next_n >= 3`) Triton `fp8_paged_mqa_logits` shapes where Triton pads `NEXT_N_P2` (`next_n >= 5` across all contexts; `next_n in {3, 4}` at `>= 64K`; `next_n <= 2` delegates to Triton `RAW_K=1`).
-  - **Serving layout note:** Engines that flatten speculative tokens into separate rows (`use_flattening=True`, reshaping Q to `[rows, 1, H, D]`) already avoid Triton `NEXT_N_P2` padding (`117/213/325 us` at `128K/384K` for `5/8` rows on A100 80 GB vs `145/272/371 us` grouped CUDA), so stock flattened Triton `RAW_K=1` remains faster and is automatically preserved by default.
+  - **Flattened serving layout (`[B, 1, H, D]`, `use_flattening=True`):** Cooperative 1x-dequant `sh_k_bf16` + on-device per-tile page-table auto-grouping beats stock flattened Triton `RAW_K=1` at `rows=8` (`168.5 vs 173.2 us` at `128K`, `293.5 vs 324.6 us` at `384K`; `0` index mismatches on both single-request and ragged shared-prefix multi-request batches), while smaller flattened batches (`rows < 8`) automatically stay on stock flattened Triton `RAW_K=1` (`104/117/184/212 us` vs `110/125/192/224 us`).
   - Exact numerical parity: `max_rel = 5.01e-07` across all 254 valid `e4m3` codes (including all 14 subnormals and `+-448.0`), `max_abs_diff = 3.052e-05` vs Triton `RAW_K=1` at `32K next_n=4`, and exact deterministic lowest-index boundary tie-breaking.
   - **A100 80 GB PCIe CUDA Graph Latency (`H=32, D=128, block=64, topk=2048`, `1,836 MHz` HBM2e, paired with vLLM `indexer_topk("persistent")`):**
 

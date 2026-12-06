@@ -48,12 +48,16 @@ def _page_stride_bytes(kv_cache: torch.Tensor, head_dim: int) -> int:
     return int(kv_cache.stride(0))
 
 
-def _should_dispatch_cuda_mqa(next_n: int, eff_max_seq: int) -> bool:
+def _should_dispatch_cuda_mqa(batch: int, next_n: int, eff_max_seq: int) -> bool:
     if os.environ.get("VLLM_GA100_TURBO_DSA_FORCE", "0").strip().lower() in ("1", "true", "yes", "on"):
         return True
     # Measured on SM80 A100 (1,836 MHz HBM2e) vs Triton RAW_K=1:
-    # next_n >= 5: 2.13x-4.56x faster across all context lengths (32K-384K).
-    # next_n in (3, 4): 1.10x-1.24x faster at >= 64K context.
+    # - Flattened [B, 1, 32, 128]: v5.2 auto-grouped CUDA beats stock flattened Triton at B >= 8 & >= 64K
+    #   (168 vs 173 us @ 128K, 293 vs 324 us @ 384K). Smaller flattened B stays on stock Triton RAW_K=1.
+    # - Native multi-row [B, next_n, 32, 128]: CUDA beats native multi-row Triton for next_n >= 5 (all ctx)
+    #   and next_n in (3, 4) at >= 64K.
+    if next_n == 1:
+        return batch >= 8 and (eff_max_seq <= 0 or eff_max_seq >= 65536)
     if next_n >= 5:
         return True
     if next_n >= 3 and (eff_max_seq <= 0 or eff_max_seq >= 65536):
@@ -191,7 +195,7 @@ def install_kimi_dsa_indexer_hook() -> bool:
                 if (
                     not getattr(kimi_dsa.envs, "VLLM_INDEXER_DSA_REF", False)
                     and _can_use_cuda_mqa(q, kv_cache)
-                    and _should_dispatch_cuda_mqa(int(q.shape[1]), int(max_seq_len) if max_seq_len is not None else int(max_model_len))
+                    and _should_dispatch_cuda_mqa(int(q.shape[0]), int(q.shape[1]), int(max_seq_len) if max_seq_len is not None else int(max_model_len))
                 ):
                     logits, _, _ = fp8_paged_mqa_logits_cuda(
                         q, kv_cache, weights, context_lens, block_tables,
@@ -290,7 +294,7 @@ def install_kimi_dsa_indexer_hook() -> bool:
                 max_model_len, max_seq_len=None, **kwargs
             ):
                 q_u8 = q.view(torch.uint8) if q.dtype != torch.uint8 else q
-                if _can_use_cuda_mqa(q_u8, kv_cache) and _should_dispatch_cuda_mqa(int(q_u8.shape[1]), int(max_seq_len) if max_seq_len is not None else int(max_model_len)):
+                if _can_use_cuda_mqa(q_u8, kv_cache) and _should_dispatch_cuda_mqa(int(q_u8.shape[0]), int(q_u8.shape[1]), int(max_seq_len) if max_seq_len is not None else int(max_model_len)):
                     logits, _, _ = fp8_paged_mqa_logits_cuda(
                         q_u8, kv_cache, weights, context_lens, block_tables,
                         max_model_len, max_seq_len=max_seq_len, emit_page_bounds=False,
