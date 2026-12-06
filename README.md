@@ -16,7 +16,8 @@ PCIe-only GA100 rigs without NVLink lose substantial throughput in stock vLLM ac
 
 | Component | Path | Role |
 |---|---|---|
-| **SM80 SASS Collectives** | `sass/ga100_turbo_allreduce.asm`, `tools/pack_sm80_cubin.py` | 1,921 verified SM80 SASS instruction slots (0 hazards via `nvdisasm` + hazard checker) packed into a standalone SM80 `.cubin`: Push-Only BAR1 P2P (TP2 PHB), Hybrid P2P + Auto-NUMA Sysmem (TP4), Dual-NUMA Sysmem (TP8), `NUMA-Hier64` prefill all-reduce, and fused 1-shot AR + RMSNorm (standard and Gemma `1+w`). |
+| **SM80 SASS Collectives** | `sass/ga100_turbo_allreduce.asm`, `tools/pack_sm80_cubin.py` | 2,930 verified SM80 SASS instruction slots (0 hazards via `nvdisasm` + hazard checker) packed into a standalone SM80 `.cubin`: Push-Only BAR1 P2P (TP2 PHB), Hybrid P2P + Auto-NUMA Sysmem (TP4), Dual-NUMA Sysmem (TP8), `NUMA-Hier64` prefill all-reduce, 8-CTA cooperative AR, and fused 1-shot AR + RMSNorm (standard and Gemma `1+w`). |
+| **Contention-Free FP32-Exact BAR1 P2P Ring Collectives** | `csrc/ga100_p2p_ring_ar.cu`, `vllm_ga100_turbo/kimi.py` | Zero-grid-barrier, 3-stage lock-free CUDA-Graph-safe BAR1 P2P kernels (`RD_FP32`, `RingFID_FP32`, `Hier2D_FP32`) ordered by `(numa, root_hash, bdf)` so each GPU writes to a single peer per step, preventing multi-NBIO PCIe posted-write credit collapse while keeping IEEE-754 FP32 accumulation exact (`0` diffs vs FP32 reference). |
 | **Rust Runtime** | `rust/ga100_turbo_rt/` | `libga100_turbo_rt.so` embeds the verified SM80 `.cubin`, probes PCIe switch/NUMA topology and PCI device IDs via sysfs, manages pinned NUMA-local shared memory (`mbind`), and enforces a **Mixed-GPU Device-ID Safety Guard** that automatically blocks direct BAR1 P2P whenever distinct GA100 PCI device IDs share a TP group (zero Xids on mixed A100 + CMP rigs). |
 | **FP16-Scale `Q8_0` DP4A Dense + LM-Head GEMV** | `csrc/ga100_q8_gemv.cu` | On-load symmetric int8 quantization (32-element blocks, FP16 block scales, `34 B / 32 weights`) with a vectorized activation-quantization prologue and DP4A inner loop. Hits `1.95 TB/s` (97% of CMP 170HX HBM2e peak) on the Qwen3.5 LM head (`292.4 us`, `1.73x` vs BF16 cuBLAS) and `2.30x` on QKVZ TP1 (`14.58 us`). |
 | **Fused 2-Launch Q8 Shared-Expert** | `csrc/ga100_q8_gemv.cu` | Collapses Qwen3.5's 6 shared-expert launches per layer (`gate_up`, `SiLU*mul`, `shared_expert_gate`, `sigmoid`, `down_proj`, scale multiply) into 2 CUDA Graph launches, computing `sigmoid(X @ W_gate^T)` in one extra parallel CTA at zero wall-clock cost (`10.94 vs 28.62 us`, `2.61x` at TP1 B=1; `1.55x-2.70x` across TP1..TP8, B=1..4). |
@@ -106,6 +107,30 @@ All decode kernels were verified inside `torch.cuda.CUDAGraph` (never eager disp
   - 4-GPU all-reduce parity (cancellation, dynamic CUDA Graph replay, dual-domain epoch wrap): `4.20x-4.81x` vs PyNCCL at `B=1`, `2.76x-3.90x` at `B=4`, `1.81x` at `B=8` (zero errors, zero Xids).
   - Single-GPU decode kernels on A100 80 GB PCIe: `half2-LOP3` MoE v3 up to `14.65x`, Marlin W4A16 `2.16x`, BF16 skinny GEMV `1.97x`, `Q8_0` LM head `1.95x`, and GDN split-2 `1.53x` (zero errors).
 
+## Turbo v5 Updates (FP32-Exact Contention-Free BAR1 P2P Ring Collectives & Kimi Mode)
+
+- **Multi-NBIO PCIe Credit-Collapse Fix:** On dual-socket EPYC PCIe rigs where GPUs span multiple root complexes/NBIOs, all-to-all mesh collectives (`flags_ar` / `CustomAllreduce`) suffer severe posted-write credit contention (`16.8x` slowdown on TP4 prefill, `18x-19x` on TP8). Turbo v5 sorts logical ranks by `(numa, root_hash, bdf)` so PHB pairs sit adjacent in ring order and runs three zero-grid-barrier, 3-stage lock-free, CUDA-Graph-safe BAR1 P2P kernels (`1.5-7.5 MiB` VRAM per GPU) that write strictly to one peer per step:
+  - **`RD_FP32` (TP2 & small TP4 `<=16 KiB`):** 2-hop recursive doubling with PHB pairs matched in hop 0 and FP32 intermediate accumulation (`__fadd_rn`).
+  - **`RingFID_FP32` (TP4 `16..256 KiB`):** Full-width 3-step FP32 reduce-scatter + 3-step BF16 all-gather ring (`1` peer per step, zero NBIO ingress contention).
+  - **`Hier2D_FP32` (dual-socket 4+4 TP8 `<=24 KiB`):** Hierarchical 2D ring (local PHB reduce -> intra-socket ring -> cross-socket bridge -> broadcast) keeping FP32 precision end-to-end.
+- **FP32-Exact Reduction Parity:** All three kernels pass adversarial BF16 cancellation (`[256, 1, -256, 0]`) across every rank at init and match FP32 reference reductions with `0` element mismatches (`max=0`, `rel_l2=0.000e+00`) on captured Kimi `q225` layer activations (`3`, `4`, `5`, and `8` rows at width `7168`) and `20/20` mutating CUDA Graph replays.
+- **8x A100 80 GB PCIe Rank-Max CUDA Graph Latency (`VLLM_GA100_TURBO=kimi`, `Sm80CudaCommunicator` vs PyNCCL vs Turbo v5):**
+
+| Topology | Shape (3-AR Decode Sum or Single AR) | Stock `Sm80Comm` (`us`) | PyNCCL (`us`) | **Turbo v5 (`us`)** | Speedup vs Stock / PyNCCL |
+|---|---|---:|---:|---:|---:|
+| **TP2 PHB** | `1x3584` / `4x3584` (`RD_FP32`) | 5.79 / 6.72 | 11.79 / 14.37 | **4.81 / 5.72** | **1.20x / 2.45x** |
+| **TP4 Single-Socket** | `1x3584` / `1x7168` (`RD_FP32`) | 14.38 / 17.15 | 19.66 / 19.61 | **10.70 / 11.06** | **1.34x-1.55x / 1.77x-1.84x** |
+| **TP4 Single-Socket** | 3-AR/layer, 3 rows (`1x3584 + 2x7168`) | 152.73 | 70.86 | **57.09** (`RingFID_FP32`) | **2.68x / 1.24x** |
+| **TP4 Single-Socket** | 3-AR/layer, 4 rows (`1x3584 + 2x7168`) | 194.92 | 74.08 | **60.00** (`RingFID_FP32`) | **3.25x / 1.23x** |
+| **TP4 Single-Socket** | 3-AR/layer, 5 rows (`1x3584 + 2x7168`) | 248.32 | 79.30 | **67.84** (`RingFID_FP32`) | **3.66x / 1.17x** |
+| **TP4 Single-Socket** | 3-AR/layer, 8 rows (`1x3584 + 2x7168`) | 355.59 | 90.47 | **78.58** (`RingFID_FP32`) | **4.53x / 1.15x** |
+| **TP4 Single-Socket** | 3-AR/layer, 12 rows (`1x3584 + 2x7168`) | 482.20 | 112.48 | **92.01** (`RingFID_FP32`) | **5.24x / 1.22x** |
+| **TP4 Single-Socket** | `512x7168` prefill (`7 MiB`, direct PyNCCL) | 7,687.85 | 509.10 | **509.10** | **15.10x / 1.00x** |
+| **TP8 Dual-Socket** | `1x3584` / `1x7168` / `3x3584` (`Hier2D_FP32`) | 183.0+ | 34.76 / 34.36 / 35.64 | **24.37 / 27.03 / 31.90** | **7.5x+ / 1.12x-1.43x** |
+
+- **Standard `VLLM_GA100_TURBO=1` TP4 Speedups (4x A100 80 GB PCIe, `test_sm80_allreduce_parity.py`):** Automatically uses BAR1 P2P Ring on homogeneous single-socket quads (`VLLM_GA100_TURBO_P2P_RING=1`), reaching **`10.3 us`** (`7.16x` vs NCCL) at `B=1 dim=2048`, **`10.7 us`** (`8.40x`) at `B=1 dim=4096`, **`12.0 us`** (`6.04x` vs NCCL, `2.09x` vs v4 sysmem) at `B=4 dim=2048`, **`18.9 us`** (`6.22x` vs NCCL, `1.65x` vs v4) at `B=4 dim=4096`, and **`22.8 us`** (`3.93x` vs NCCL, `1.97x` vs v4) at `B=8 dim=4096`.
+- **Open-Source Driver Parity:** Verified end-to-end on both proprietary NVIDIA drivers and the open-source Rust kernel driver ([nvdriver](https://github.com/darkmaniac7/nvdriver-ga100-cmp) `nvidia_rs.ko`) on 8x A100 80 GB PCIe (`11.06 us` at `1x3584`, `16.64 us` at `4x3584`, `21.35 us` at `4x7168`, `32.87 us` at `12x7168`, zero Xids).
+
 ## Building
 
 Prerequisites: CUDA Toolkit (`nvcc`, `nvdisasm` with `sm_80`), `nasm`, Rust (`cargo`), Python 3.10+, and PyTorch matching your target vLLM container or virtualenv.
@@ -164,11 +189,23 @@ vllm serve Qwen/Qwen3.5-35B-A3B-GPTQ-Int4 \
   --tensor-parallel-size 8 --dtype bfloat16 --quantization gptq_marlin
 ```
 
+### Kimi / Multi-NBIO PCIe Collective Mode (`TP2` / `TP4` / `TP8`, Zero Model-Kernel Override)
+
+Hooks `Sm80CudaCommunicator` collectives only (leaving custom model quantization/attention kernels untouched):
+
+```bash
+PYTHONPATH=/path/to/build/site \
+VLLM_GA100_TURBO=kimi \
+NCCL_P2P_LEVEL=SYS \
+vllm serve <model> --tensor-parallel-size 4 --dtype bfloat16
+```
+
 ## Environment Variables
 
 | Variable | Default | Description |
 |---|---:|---|
-| `VLLM_GA100_TURBO` | `0` | Master plugin enable (`1` activates collectives and default decode hooks). |
+| `VLLM_GA100_TURBO` | `0` | Master plugin enable (`1` activates collectives and default decode hooks; `kimi` activates collective-only FP32-exact P2P Ring/RD/Hier2D hook for `Sm80CudaCommunicator`). |
+| `VLLM_GA100_TURBO_P2P_RING` | `1` | Enable contention-free FP32-exact BAR1 P2P Ring/RD/Hier2D collectives on homogeneous GA100 PCIe quads/octads (`0` falls back to v4 SASS/sysmem). |
 | `VLLM_GA100_TURBO_Q8_DENSE` | `0` | Quantize BF16 dense projections and LM head on load to FP16-scale `Q8_0` DP4A GEMV (`B<=VLLM_GA100_TURBO_Q8_MAX_B`). |
 | `VLLM_GA100_TURBO_Q8_MAX_B` | `8` | Maximum token batch size routed to `Q8_0` DP4A dense and LM-head GEMV (`1..8`). |
 | `VLLM_GA100_TURBO_Q8_ALL_SHAPES` | `1` | Enable `Q8_0` quantization across all eligible linear projection shapes. |
@@ -188,6 +225,7 @@ vllm serve Qwen/Qwen3.5-35B-A3B-GPTQ-Int4 \
 
 - `make verify-sass` runs the SM80 SASS assembler/verifier unit suite and `nvdisasm` hazard audit.
 - `tests/test_sm80_allreduce_parity.py` validates TP2/TP4/TP8 all-reduce numerical parity against PyTorch/NCCL.
+- `tests/test_p2p_ring_and_kimi.py` validates topology ring planning, FP32-exact cancellation, real-activation parity, CUDA Graph replay, and `VLLM_GA100_TURBO=kimi` routing.
 - `tests/test_sm80_decode_kernels.py` validates `Q8_0` dense, fused shared-expert, BF16 skinny GEMV, and `half2-LOP3` MoE v3 against reference FP16/Marlin outputs.
 - `tests/bench_vllm_ab.py` and `tests/quality_gate.py` reproduce the end-to-end throughput and 60-item accuracy benchmarks.
 

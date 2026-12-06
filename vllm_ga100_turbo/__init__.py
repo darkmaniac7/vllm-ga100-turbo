@@ -17,7 +17,8 @@ def register() -> None:
     global _INSTALLED
     if _INSTALLED:
         return
-    if os.environ.get("VLLM_GA100_TURBO", "0").strip().lower() not in ("1", "true", "yes", "on"):
+    mode = os.environ.get("VLLM_GA100_TURBO", "0").strip().lower()
+    if mode not in ("1", "true", "yes", "on", "kimi", "kimi-tp4"):
         return
     _INSTALLED = True
 
@@ -27,6 +28,14 @@ def register() -> None:
 
     from . import ops  # noqa: F401
     from .communicator import Ga100TurboAllReduce
+
+    if mode in ("kimi", "kimi-tp4"):
+        from .kimi import install_kimi_collective_hook
+
+        install_kimi_collective_hook(Ga100TurboAllReduce)
+        logger.info("[ga100_turbo] Kimi FP32-exact P2P Ring hook registered (VLLM_GA100_TURBO=%s)", mode)
+        return
+
     from .decode_hooks import install_all_decode_hooks
 
     _patch_cuda_communicator(Ga100TurboAllReduce)

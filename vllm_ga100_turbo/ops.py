@@ -24,6 +24,10 @@ def register_fakes() -> None:
     def _fake_allreduce_bf16(inp: torch.Tensor) -> torch.Tensor:
         return torch.empty_like(inp)
 
+    @torch.library.register_fake("ga100_turbo::ring_allreduce_bf16")
+    def _fake_ring_allreduce_bf16(inp: torch.Tensor, mode: int) -> torch.Tensor:
+        return torch.empty_like(inp)
+
     @torch.library.register_fake("ga100_turbo::fused_ar_add_rms_bf16")
     def _fake_fused_ar_add_rms_bf16(
         inp: torch.Tensor,

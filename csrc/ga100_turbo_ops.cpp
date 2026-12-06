@@ -136,9 +136,24 @@ extern "C" int launch_ga100_q8_gemv(
 extern "C" int launch_ga100_q8_gemv_split2(
     const void* X, const void* Q, const void* S, void* Y1, void* Y2,
     int B, int K, int N_total, int N1, int rows_per_cta, cudaStream_t stream);
+
+extern "C" void* ga100_ring_create(
+    int rank, int world_size, int decode_max_bytes,
+    int ring_pos, int ring_next, int hier_next, int hier_xpeer, int enable_hier2d,
+    int rd_peer0, int rd_peer1, int rd_peer2,
+    uint8_t* rd_ipc_out, uint8_t* ring_ipc_out, uint8_t* hier_ipc_out);
+
+extern "C" int ga100_ring_connect(
+    void* ptr, const uint8_t* rd_ipcs, const uint8_t* ring_ipcs, const uint8_t* hier_ipcs);
+
+extern "C" void ga100_ring_destroy(void* ptr);
+
+extern "C" int ga100_ring_allreduce_bf16(
+    void* ptr, const void* inp, void* out, int nbytes, int mode, cudaStream_t stream);
 } // namespace ga100_turbo
 
 static void* g_active_tp_comm = nullptr;
+static void* g_active_ring_comm = nullptr;
 
 static std::tuple<std::string, int64_t, int64_t, int64_t> probe_current_device() {
     char bdf[64] = {0};
@@ -263,6 +278,104 @@ static void destroy_comm(int64_t handle) {
     if (ptr != nullptr) {
         ga100_turbo_destroy(ptr);
     }
+}
+
+static std::tuple<int64_t, std::vector<int64_t>, std::vector<int64_t>, std::vector<int64_t>>
+create_ring_comm(
+    int64_t rank,
+    int64_t ws,
+    int64_t decode_max_bytes,
+    int64_t ring_pos,
+    int64_t ring_next,
+    int64_t hier_next,
+    int64_t hier_xpeer,
+    bool enable_hier2d,
+    int64_t rd_peer0,
+    int64_t rd_peer1,
+    int64_t rd_peer2) {
+    uint8_t rd_raw[64] = {0}, ring_raw[64] = {0}, hier_raw[64] = {0};
+    void* ptr = ga100_turbo::ga100_ring_create(
+        static_cast<int>(rank),
+        static_cast<int>(ws),
+        static_cast<int>(decode_max_bytes),
+        static_cast<int>(ring_pos),
+        static_cast<int>(ring_next),
+        static_cast<int>(hier_next),
+        static_cast<int>(hier_xpeer),
+        enable_hier2d ? 1 : 0,
+        static_cast<int>(rd_peer0),
+        static_cast<int>(rd_peer1),
+        static_cast<int>(rd_peer2),
+        rd_raw,
+        ring_raw,
+        hier_raw);
+    auto to_vec = [](const uint8_t* b) {
+        std::vector<int64_t> v(64);
+        for (int i = 0; i < 64; ++i) v[i] = static_cast<int64_t>(b[i]);
+        return v;
+    };
+    return {reinterpret_cast<int64_t>(ptr), to_vec(rd_raw), to_vec(ring_raw), to_vec(hier_raw)};
+}
+
+static int64_t connect_ring_comm(
+    int64_t handle,
+    const std::vector<int64_t>& flat_rd,
+    const std::vector<int64_t>& flat_ring,
+    const std::vector<int64_t>& flat_hier,
+    bool set_active_tp) {
+    if (handle == 0) return -1;
+    auto to_bytes = [](const std::vector<int64_t>& v) {
+        std::vector<uint8_t> b(v.size());
+        for (size_t i = 0; i < v.size(); ++i) b[i] = static_cast<uint8_t>(v[i] & 0xFF);
+        return b;
+    };
+    auto b_rd = to_bytes(flat_rd);
+    auto b_ring = to_bytes(flat_ring);
+    auto b_hier = to_bytes(flat_hier);
+    int rc = ga100_turbo::ga100_ring_connect(
+        reinterpret_cast<void*>(handle), b_rd.data(), b_ring.data(), b_hier.data());
+    if (rc == 0 && set_active_tp) {
+        g_active_ring_comm = reinterpret_cast<void*>(handle);
+    }
+    return static_cast<int64_t>(rc);
+}
+
+static void destroy_ring_comm(int64_t handle) {
+    void* ptr = reinterpret_cast<void*>(handle);
+    if (ptr == g_active_ring_comm) {
+        g_active_ring_comm = nullptr;
+    }
+    if (ptr != nullptr) {
+        ga100_turbo::ga100_ring_destroy(ptr);
+    }
+}
+
+static torch::Tensor ring_allreduce_bf16_op(const torch::Tensor& input, int64_t mode) {
+    TORCH_CHECK(g_active_ring_comm != nullptr, "ga100_turbo active ring comm not initialized");
+    auto inp = input.is_contiguous() ? input : input.contiguous();
+    auto out = torch::empty_like(inp);
+    const int64_t nbytes = inp.numel() * 2;
+    if (nbytes == 0) return out;
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(inp.get_device()).stream();
+    int rc = ga100_turbo::ga100_ring_allreduce_bf16(
+        g_active_ring_comm, inp.data_ptr(), out.data_ptr(),
+        static_cast<int>(nbytes), static_cast<int>(mode), stream);
+    TORCH_CHECK(rc == 0, "ga100_ring_allreduce_bf16 failed rc=", rc);
+    return out;
+}
+
+static torch::Tensor ring_allreduce_bf16_with_handle(int64_t handle, const torch::Tensor& input, int64_t mode) {
+    TORCH_CHECK(handle != 0, "null ring comm handle");
+    auto inp = input.is_contiguous() ? input : input.contiguous();
+    auto out = torch::empty_like(inp);
+    const int64_t nbytes = inp.numel() * 2;
+    if (nbytes == 0) return out;
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(inp.get_device()).stream();
+    int rc = ga100_turbo::ga100_ring_allreduce_bf16(
+        reinterpret_cast<void*>(handle), inp.data_ptr(), out.data_ptr(),
+        static_cast<int>(nbytes), static_cast<int>(mode), stream);
+    TORCH_CHECK(rc == 0, "ga100_ring_allreduce_bf16 failed rc=", rc);
+    return out;
 }
 
 static torch::Tensor allreduce_bf16_op(const torch::Tensor& input) {
@@ -835,6 +948,7 @@ static torch::Tensor q6_gemv_op(
 
 TORCH_LIBRARY(ga100_turbo, m) {
     m.def("allreduce_bf16(Tensor input) -> Tensor");
+    m.def("ring_allreduce_bf16(Tensor input, int mode) -> Tensor");
     m.def("fused_ar_add_rms_bf16(Tensor input, Tensor residual, Tensor weight, float eps, bool gemma_plus1) -> (Tensor, Tensor)");
     m.def("fused_ar_rms_bf16(Tensor input, Tensor weight, float eps, bool gemma_plus1) -> (Tensor, Tensor)");
     m.def("fused_ar_add_rms_inplace_bf16(Tensor(a!) input, Tensor(b!) residual, Tensor weight, float eps, bool gemma_plus1) -> (Tensor(a!), Tensor(b!))");
@@ -858,6 +972,7 @@ TORCH_LIBRARY(ga100_turbo, m) {
 
 TORCH_LIBRARY_IMPL(ga100_turbo, CUDA, m) {
     m.impl("allreduce_bf16", allreduce_bf16_op);
+    m.impl("ring_allreduce_bf16", ring_allreduce_bf16_op);
     m.impl("fused_ar_add_rms_bf16", fused_ar_add_rms_bf16_op);
     m.impl("fused_ar_rms_bf16", fused_ar_rms_bf16_op);
     m.impl("fused_ar_add_rms_inplace_bf16", fused_ar_add_rms_inplace_bf16_op);
@@ -890,6 +1005,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("set_mcta_seq_for_test", &set_mcta_seq_for_test);
     m.def("destroy_comm", &destroy_comm);
     m.def("allreduce_bf16_with_handle", &allreduce_bf16_with_handle);
+    m.def("create_ring_comm", &create_ring_comm);
+    m.def("connect_ring_comm", &connect_ring_comm);
+    m.def("destroy_ring_comm", &destroy_ring_comm);
+    m.def("ring_allreduce_bf16_with_handle", &ring_allreduce_bf16_with_handle);
     m.def("fused_ar_add_rms_inplace_bf16", &fused_ar_add_rms_inplace_bf16_op);
     m.def("marlin_moe_decode_bf16", &marlin_moe_decode_bf16_op);
     m.def("marlin_linear_decode_bf16", &marlin_linear_decode_bf16_op);
