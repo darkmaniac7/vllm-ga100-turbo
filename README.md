@@ -150,6 +150,12 @@ All decode kernels were verified inside `torch.cuda.CUDAGraph` (never eager disp
 | RTX PRO 6000 Blackwell (SM120) | `128K` (`M=768, N=129024`) | 3.375 | **2.573** | **315.4 TFLOP/s** | **1.31x** |
 | RTX PRO 6000 Blackwell (SM120) | `380K` (`M=340, N=380000`) | 3.277 | **2.587** | **409.2 TFLOP/s** | **1.27x** |
 
+  - **End-to-End 10-GPU Serving Impact (8x A100 80 GB PCIe + 2x RTX PRO 6000 Blackwell, 384K Context):** Deployed alongside fused dense prefill transforms and sparse prefill MLA, `15/15` exact prompt hash, output token ID, and prefix-cache matches across `32K`, `131K`, and `380K`:
+    - Cold prefill: `32K` `9.63 -> 9.33 s` (`+3.3%`), `131K` `36.37 -> 34.81 s` (`+4.5%`), `380K` `118.85 -> 110.07 s` (`+8.0%`, `-8.79 s`).
+    - Cached `380K` repeat / new question: `2.88 / 2.89 s -> 2.61 / 2.60 s` (`+10.1% / +11.3%`).
+    - Matched 18-prompt short-context decode: `68.66 -> 70.13 tok/s` fresh (`+2.15%`), `78.83 -> 85.26 tok/s` warm (`+8.16%`, step latency `43.07 -> 42.59 ms`).
+  - **Explicit Triton Tuning Preservation:** Both prefill and paged decode MQA hooks inspect extra positional/keyword tuning arguments and forward explicitly tuned calls directly to stock Triton while dispatching default calls to the CUDA operators.
+
 ### SM80 CUDA DSA Sparse Indexer & Fused RingFID + RMSNorm (`v5.1`)
 
 - **SM80 CUDA FP8 Paged MQA Logits (`VLLM_GA100_TURBO=dsa` or `VLLM_GA100_TURBO=kimi` + `VLLM_GA100_TURBO_DSA_INDEXER=1`):**
