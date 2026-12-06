@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+from functools import wraps
 from typing import Optional
 
 import torch
@@ -310,15 +311,17 @@ def install_kimi_dsa_indexer_hook() -> bool:
             if hasattr(triton_mqa, "fp8_mqa_logits_triton"):
                 orig_prefill_mqa = triton_mqa.fp8_mqa_logits_triton
 
+                @wraps(orig_prefill_mqa)
                 def turbo_prefill_mqa(
-                    q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, **kwargs
+                    q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, *args, **kwargs
                 ):
-                    if _can_use_cuda_prefill_mqa(q, kv):
+                    # Explicit tuning options apply to the Triton implementation.
+                    if not args and not kwargs and _can_use_cuda_prefill_mqa(q, kv):
                         return fp8_prefill_mqa_logits_fast(
                             q, kv, weights, cu_seqlen_ks, cu_seqlen_ke
                         )
                     return orig_prefill_mqa(
-                        q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, **kwargs
+                        q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, *args, **kwargs
                     )
 
                 triton_mqa.fp8_mqa_logits_triton = turbo_prefill_mqa
