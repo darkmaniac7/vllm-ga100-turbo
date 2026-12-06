@@ -290,10 +290,16 @@ def install_kimi_dsa_indexer_hook() -> bool:
         if not getattr(triton_mqa, "_ga100_turbo_dsa_installed", False):
             orig_triton_mqa = triton_mqa.fp8_paged_mqa_logits_triton
 
+            @wraps(orig_triton_mqa)
             def turbo_triton_mqa(
                 q, kv_cache, weights, context_lens, block_tables,
-                max_model_len, max_seq_len=None, **kwargs
+                max_model_len, max_seq_len=None, *args, **kwargs
             ):
+                if args or kwargs:
+                    return orig_triton_mqa(
+                        q, kv_cache, weights, context_lens, block_tables,
+                        max_model_len, max_seq_len, *args, **kwargs
+                    )
                 q_u8 = q.view(torch.uint8) if q.dtype != torch.uint8 else q
                 if _can_use_cuda_mqa(q_u8, kv_cache) and _should_dispatch_cuda_mqa(int(q_u8.shape[0]), int(q_u8.shape[1]), int(max_seq_len) if max_seq_len is not None else int(max_model_len)):
                     logits, _, _ = fp8_paged_mqa_logits_cuda(
@@ -303,7 +309,7 @@ def install_kimi_dsa_indexer_hook() -> bool:
                     return logits
                 return orig_triton_mqa(
                     q, kv_cache, weights, context_lens, block_tables,
-                    max_model_len, max_seq_len=max_seq_len, **kwargs
+                    max_model_len, max_seq_len=max_seq_len
                 )
 
             triton_mqa.fp8_paged_mqa_logits_triton = turbo_triton_mqa
