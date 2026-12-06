@@ -95,3 +95,14 @@ def install_kimi_collective_hook(TurboCls) -> bool:
     target_cls._ga100_kimi_installed = True
     logger.info("[ga100_turbo.kimi] Installed Kimi FP32-exact P2P Ring hook on %s", target_cls.__name__)
     return True
+
+
+def maybe_install_kimi_dsa_hook() -> bool:
+    """Opt-in SM80 CUDA DSA indexer inside VLLM_GA100_TURBO=kimi when VLLM_GA100_TURBO_DSA_INDEXER=1."""
+    import os
+    if os.environ.get("VLLM_GA100_TURBO_DSA_INDEXER", "0").strip().lower() not in (
+        "1", "true", "yes", "on"
+    ):
+        return False
+    from .dsa_indexer import install_kimi_dsa_indexer_hook
+    return install_kimi_dsa_indexer_hook()

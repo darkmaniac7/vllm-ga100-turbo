@@ -488,6 +488,20 @@ class Ga100TurboAllReduce:
             return False
         return num_tokens <= 16
 
+    def ring_allreduce_rmsnorm(
+        self,
+        input_: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float = 1e-5,
+        gemma_plus1: bool = False,
+    ) -> torch.Tensor:
+        if not self.ring_enabled or not self.ring_handle:
+            raise RuntimeError("Ring communicator not initialized for fused ring_allreduce_rmsnorm")
+        return _C.ring_allreduce_rmsnorm_bf16_with_handle(
+            int(self.ring_handle), input_, residual, weight, float(eps), bool(gemma_plus1)
+        )
+
     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
         if self.ring_enabled:
             mode = self.select_ring_mode(inp.numel() * 2)

@@ -18,6 +18,8 @@ PCIe-only GA100 rigs without NVLink lose substantial throughput in stock vLLM ac
 |---|---|---|
 | **SM80 SASS Collectives** | `sass/ga100_turbo_allreduce.asm`, `tools/pack_sm80_cubin.py` | 2,930 verified SM80 SASS instruction slots (0 hazards via `nvdisasm` + hazard checker) packed into a standalone SM80 `.cubin`: Push-Only BAR1 P2P (TP2 PHB), Hybrid P2P + Auto-NUMA Sysmem (TP4), Dual-NUMA Sysmem (TP8), `NUMA-Hier64` prefill all-reduce, 8-CTA cooperative AR, and fused 1-shot AR + RMSNorm (standard and Gemma `1+w`). |
 | **Contention-Free FP32-Exact BAR1 P2P Ring Collectives** | `csrc/ga100_p2p_ring_ar.cu`, `vllm_ga100_turbo/kimi.py` | Zero-grid-barrier, 3-stage lock-free CUDA-Graph-safe BAR1 P2P kernels (`RD_FP32`, `RingFID_FP32`, `Hier2D_FP32`) ordered by `(numa, root_hash, bdf)` so each GPU writes to a single peer per step, preventing multi-NBIO PCIe posted-write credit collapse while keeping IEEE-754 FP32 accumulation exact (`0` diffs vs FP32 reference). |
+| **Fused RingFID_FP32 + Residual Add + RMSNorm** | `csrc/ga100_p2p_ring_ar.cu` | Row-parallel 1-CTA/row BAR1 P2P FP32-exact Ring AllReduce fused with in-place residual add and zero-HBM-reread shared-memory RMSNorm (standard and Gemma `1+w`, CUDA-Graph-safe), `1.13x-1.28x` faster than separate `RingFID_FP32` + vLLM CUDA `fused_add_rms_norm` on single-socket TP4 (`4x7168`: `25.63 -> 20.77 us`). |
+| **SM80 CUDA DSA Sparse Indexer** | `csrc/ga100_dsa_indexer.cu`, `vllm_ga100_turbo/dsa_indexer.py` | Register-pinned `Q` + double-buffered 128-bit `cp.async` XOR-swizzled `K` pages + `ldmatrix.x4` + inline `e4m3 -> bf16` PTX + `mma.sync.m16n8k16` FP8 paged MQA logits with exact `kRowsPerCta` specialization (`1..8`, single K-cache pass up to `next_n=8`, zero `NEXT_N_P2` padding waste, strided BLHNC support) and an exact page-pruned radix Top-K kernel. Up to `4.56x` faster logits (`3.64x` full indexer) vs Triton `RAW_K=1` on A100 80 GB PCIe. |
 | **Rust Runtime** | `rust/ga100_turbo_rt/` | `libga100_turbo_rt.so` embeds the verified SM80 `.cubin`, probes PCIe switch/NUMA topology and PCI device IDs via sysfs, manages pinned NUMA-local shared memory (`mbind`), and enforces a **Mixed-GPU Device-ID Safety Guard** that automatically blocks direct BAR1 P2P whenever distinct GA100 PCI device IDs share a TP group (zero Xids on mixed A100 + CMP rigs). |
 | **FP16-Scale `Q8_0` DP4A Dense + LM-Head GEMV** | `csrc/ga100_q8_gemv.cu` | On-load symmetric int8 quantization (32-element blocks, FP16 block scales, `34 B / 32 weights`) with a vectorized activation-quantization prologue and DP4A inner loop. Hits `1.95 TB/s` (97% of CMP 170HX HBM2e peak) on the Qwen3.5 LM head (`292.4 us`, `1.73x` vs BF16 cuBLAS) and `2.30x` on QKVZ TP1 (`14.58 us`). |
 | **Fused 2-Launch Q8 Shared-Expert** | `csrc/ga100_q8_gemv.cu` | Collapses Qwen3.5's 6 shared-expert launches per layer (`gate_up`, `SiLU*mul`, `shared_expert_gate`, `sigmoid`, `down_proj`, scale multiply) into 2 CUDA Graph launches, computing `sigmoid(X @ W_gate^T)` in one extra parallel CTA at zero wall-clock cost (`10.94 vs 28.62 us`, `2.61x` at TP1 B=1; `1.55x-2.70x` across TP1..TP8, B=1..4). |
@@ -131,6 +133,39 @@ All decode kernels were verified inside `torch.cuda.CUDAGraph` (never eager disp
 - **Standard `VLLM_GA100_TURBO=1` TP4 Speedups (4x A100 80 GB PCIe, `test_sm80_allreduce_parity.py`):** Automatically uses BAR1 P2P Ring on homogeneous single-socket quads (`VLLM_GA100_TURBO_P2P_RING=1`), reaching **`10.3 us`** (`7.16x` vs NCCL) at `B=1 dim=2048`, **`10.7 us`** (`8.40x`) at `B=1 dim=4096`, **`12.0 us`** (`6.04x` vs NCCL, `2.09x` vs v4 sysmem) at `B=4 dim=2048`, **`18.9 us`** (`6.22x` vs NCCL, `1.65x` vs v4) at `B=4 dim=4096`, and **`22.8 us`** (`3.93x` vs NCCL, `1.97x` vs v4) at `B=8 dim=4096`.
 - **Open-Source Driver Parity:** Verified end-to-end on both proprietary NVIDIA drivers and the open-source Rust kernel driver ([nvdriver](https://github.com/darkmaniac7/nvdriver-ga100-cmp) `nvidia_rs.ko`) on 8x A100 80 GB PCIe (`11.06 us` at `1x3584`, `16.64 us` at `4x3584`, `21.35 us` at `4x7168`, `32.87 us` at `12x7168`, zero Xids).
 
+### SM80 CUDA DSA Sparse Indexer & Fused RingFID + RMSNorm (`v5.1`)
+
+- **SM80 CUDA FP8 Paged MQA Logits (`VLLM_GA100_TURBO=dsa` or `VLLM_GA100_TURBO=kimi` + `VLLM_GA100_TURBO_DSA_INDEXER=1`):**
+  - Replaces Triton `fp8_paged_mqa_logits` on speculative decode shapes (`next_n >= 5` across all contexts; `next_n in {3, 4}` at `>= 64K`, keeping Triton `RAW_K=1` on `next_n <= 2` for zero regressions across every shape).
+  - Exact numerical parity: `max_rel = 5.01e-07` across all 254 valid `e4m3` codes (including all 14 subnormals and `+-448.0`), `max_abs_diff = 3.052e-05` vs Triton `RAW_K=1` at `32K next_n=4`, and exact deterministic lowest-index boundary tie-breaking.
+  - **A100 80 GB PCIe CUDA Graph Latency (`H=32, D=128, block=64, topk=2048`, `1,836 MHz` HBM2e, paired with vLLM `indexer_topk("persistent")`):**
+
+| Context | `next_n` | Triton `RAW_K=1` Logits (`us`) | **CUDA `ldmatrix.x4` Logits (`us`)** | Logits Speedup | Full Logits + Top-K (`us`) | Full Speedup |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32K | 5 | 76.70 | **36.00** | **2.13x** | 115.81 -> **66.38** | **1.74x** |
+| 32K | 8 | 123.62 | **37.93** | **3.26x** | 152.64 -> **69.06** | **2.21x** |
+| 128K | 3 | 67.50 | **54.60** | **1.24x** | 104.59 -> **91.83** | **1.14x** |
+| 128K | 4 | 71.45 | **64.72** | **1.10x** | 108.83 -> **102.17** | **1.07x** |
+| 128K | 5 | 246.93 | **81.94** | **3.01x** | 307.26 -> **121.22** | **2.53x** |
+| 128K | 8 | 439.05 | **102.60** | **4.28x** | 484.35 -> **143.87** | **3.37x** |
+| 384K | 3 | 187.02 | **154.99** | **1.21x** | 254.57 -> **222.39** | **1.14x** |
+| 384K | 4 | 200.11 | **166.81** | **1.20x** | 268.23 -> **236.15** | **1.14x** |
+| 384K | 5 | 702.14 | **208.14** | **3.37x** | 793.07 -> **280.94** | **2.82x** |
+| 384K | 8 | 1,269.29 | **278.24** | **4.56x** | 1,387.32 -> **381.48** | **3.64x** |
+
+- **Fused TP4 `RingFID_FP32` + Residual Add + RMSNorm (`ring_allreduce_rmsnorm_bf16`):**
+  - Eliminates the post-AllReduce kernel launch and HBM round-trip by holding the updated residual in shared memory (`sh_h[1024]`) and computing RMSNorm inline with exact FP32 residual parity (`res_diff = 0.0`, `out_max <= 0.0020`).
+  - **4x A100 80 GB PCIe Single-Socket Quad Rank-Max CUDA Graph Latency (vs separate `RingFID_FP32` + vLLM CUDA `fused_add_rms_norm`):**
+
+| Shape | Separate `RingFID_FP32` + CUDA `fused_add_rms_norm` (`us`) | **Fused `RingFID_FP32+RMSNorm` (`us`)** | Speedup |
+|---|---:|---:|---:|
+| `1x3584` | 18.36 | **16.28** | **1.13x** |
+| `4x3584` | 23.16 | **18.62** | **1.24x** |
+| `4x7168` | 25.63 | **20.77** | **1.23x** |
+| `5x7168` | 27.27 | **22.10** | **1.23x** |
+| `8x7168` | 33.83 | **26.40** | **1.28x** |
+| `12x7168` | 40.91 | **33.09** | **1.24x** |
+
 ## Building
 
 Prerequisites: CUDA Toolkit (`nvcc`, `nvdisasm` with `sm_80`), `nasm`, Rust (`cargo`), Python 3.10+, and PyTorch matching your target vLLM container or virtualenv.
@@ -204,7 +239,10 @@ vllm serve <model> --tensor-parallel-size 4 --dtype bfloat16
 
 | Variable | Default | Description |
 |---|---:|---|
-| `VLLM_GA100_TURBO` | `0` | Master plugin enable (`1` activates collectives and default decode hooks; `kimi` activates collective-only FP32-exact P2P Ring/RD/Hier2D hook for `Sm80CudaCommunicator`). |
+| `VLLM_GA100_TURBO` | `0` | Master plugin enable (`1` activates collectives and default decode hooks; `kimi` activates collective-only FP32-exact P2P Ring/RD/Hier2D hook for `Sm80CudaCommunicator`; `dsa` activates standalone SM80 CUDA DSA sparse indexer hook). |
+| `VLLM_GA100_TURBO_DSA_INDEXER` | `0` | Enable the SM80 CUDA DSA sparse indexer inside `VLLM_GA100_TURBO=kimi` mode (`1` enables zero-regression smart dispatch for `next_n >= 5` and `next_n in {3, 4}` at `>= 64K`). |
+| `VLLM_GA100_TURBO_DSA_FORCE` | `0` | Force SM80 CUDA DSA MQA logits across all `next_n >= 1` shapes regardless of context length (for benchmarking or parity checks). |
+| `VLLM_GA100_TURBO_DSA_TOPK` | `0` | Use single-CTA page-pruned radix Top-K with inline tie-break instead of vLLM multi-CTA `indexer_topk` (`0` keeps parallel `indexer_topk`). |
 | `VLLM_GA100_TURBO_P2P_RING` | `1` | Enable contention-free FP32-exact BAR1 P2P Ring/RD/Hier2D collectives on homogeneous GA100 PCIe quads/octads (`0` falls back to v4 SASS/sysmem). |
 | `VLLM_GA100_TURBO_Q8_DENSE` | `0` | Quantize BF16 dense projections and LM head on load to FP16-scale `Q8_0` DP4A GEMV (`B<=VLLM_GA100_TURBO_Q8_MAX_B`). |
 | `VLLM_GA100_TURBO_Q8_MAX_B` | `8` | Maximum token batch size routed to `Q8_0` DP4A dense and LM-head GEMV (`1..8`). |
@@ -226,6 +264,7 @@ vllm serve <model> --tensor-parallel-size 4 --dtype bfloat16
 - `make verify-sass` runs the SM80 SASS assembler/verifier unit suite and `nvdisasm` hazard audit.
 - `tests/test_sm80_allreduce_parity.py` validates TP2/TP4/TP8 all-reduce numerical parity against PyTorch/NCCL.
 - `tests/test_p2p_ring_and_kimi.py` validates topology ring planning, FP32-exact cancellation, real-activation parity, CUDA Graph replay, and `VLLM_GA100_TURBO=kimi` routing.
+- `tests/test_dsa_indexer_and_fused_ring.py` validates SM80 CUDA DSA sparse indexer parity (strided BLHNC pages, all 254 `e4m3` codes, boundary tie-breaking, 32K/128K/384K CUDA Graphs vs Triton `RAW_K=1`) and TP4 fused `RingFID_FP32+RMSNorm`.
 - `tests/test_sm80_decode_kernels.py` validates `Q8_0` dense, fused shared-expert, BF16 skinny GEMV, and `half2-LOP3` MoE v3 against reference FP16/Marlin outputs.
 - `tests/bench_vllm_ab.py` and `tests/quality_gate.py` reproduce the end-to-end throughput and 60-item accuracy benchmarks.
 

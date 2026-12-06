@@ -150,6 +150,25 @@ extern "C" void ga100_ring_destroy(void* ptr);
 
 extern "C" int ga100_ring_allreduce_bf16(
     void* ptr, const void* inp, void* out, int nbytes, int mode, cudaStream_t stream);
+
+extern "C" int ga100_ring_allreduce_rmsnorm_bf16(
+    void* ptr, const void* inp, void* residual_inout, const void* weight, void* out,
+    int rows, int hidden, float eps, int gemma_mode, cudaStream_t stream);
+
+extern "C" int ga100_fp8_paged_mqa_logits_f32(
+    const void* q_u8, const void* kv_u8, const void* weights_f32,
+    const void* ctx_i32, const void* bt_i32,
+    void* out_f32, void* page_max_f32, void* page_min_f32,
+    int B, int next_n, int H, int D, int block_size,
+    int max_model_len, int n_tiles_cap,
+    int64_t stride_qb, int64_t stride_qt, int64_t stride_qh,
+    int64_t stride_wm, int64_t stride_ctx_b, int64_t stride_ctx_t,
+    int64_t stride_bt, int64_t page_bytes, cudaStream_t stream);
+
+extern "C" int ga100_dsa_block_pruned_topk_i32(
+    const void* logits_f32, const void* page_max_f32, const void* page_min_f32,
+    const void* ctx_i32, void* out_idx_i32,
+    int num_rows, int max_model_len, int n_tiles_cap, int topk, cudaStream_t stream);
 } // namespace ga100_turbo
 
 static void* g_active_tp_comm = nullptr;
@@ -376,6 +395,117 @@ static torch::Tensor ring_allreduce_bf16_with_handle(int64_t handle, const torch
         static_cast<int>(nbytes), static_cast<int>(mode), stream);
     TORCH_CHECK(rc == 0, "ga100_ring_allreduce_bf16 failed rc=", rc);
     return out;
+}
+
+static torch::Tensor ring_allreduce_rmsnorm_bf16_impl(
+    void* comm_ptr, const torch::Tensor& input, torch::Tensor residual,
+    const torch::Tensor& weight, double eps, bool gemma_plus1
+) {
+    TORCH_CHECK(comm_ptr != nullptr, "null ring comm handle");
+    TORCH_CHECK(input.dtype() == torch::kBFloat16 && residual.dtype() == torch::kBFloat16 && weight.dtype() == torch::kBFloat16,
+                "ring_allreduce_rmsnorm_bf16 requires bfloat16 tensors");
+    auto inp = input.is_contiguous() ? input : input.contiguous();
+    TORCH_CHECK(residual.is_contiguous(), "residual must be contiguous for in-place update");
+    auto w = weight.is_contiguous() ? weight : weight.contiguous();
+    auto out = torch::empty_like(inp);
+    const int64_t hidden = inp.size(-1);
+    const int64_t rows = inp.numel() / hidden;
+    if (rows == 0) return out;
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(inp.get_device()).stream();
+    int rc = ga100_turbo::ga100_ring_allreduce_rmsnorm_bf16(
+        comm_ptr, inp.data_ptr(), residual.data_ptr(), w.data_ptr(), out.data_ptr(),
+        static_cast<int>(rows), static_cast<int>(hidden),
+        static_cast<float>(eps), gemma_plus1 ? 1 : 0, stream);
+    TORCH_CHECK(rc == 0, "ga100_ring_allreduce_rmsnorm_bf16 failed rc=", rc);
+    return out;
+}
+
+static torch::Tensor ring_allreduce_rmsnorm_bf16_op(
+    const torch::Tensor& input, torch::Tensor residual,
+    const torch::Tensor& weight, double eps, bool gemma_plus1
+) {
+    return ring_allreduce_rmsnorm_bf16_impl(g_active_ring_comm, input, residual, weight, eps, gemma_plus1);
+}
+
+static torch::Tensor ring_allreduce_rmsnorm_bf16_with_handle(
+    int64_t handle, const torch::Tensor& input, torch::Tensor residual,
+    const torch::Tensor& weight, double eps, bool gemma_plus1
+) {
+    return ring_allreduce_rmsnorm_bf16_impl(reinterpret_cast<void*>(handle), input, residual, weight, eps, gemma_plus1);
+}
+
+static std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> fp8_paged_mqa_logits_op(
+    const torch::Tensor& q,
+    const torch::Tensor& kv_cache,
+    const torch::Tensor& weights,
+    const torch::Tensor& ctx_lens,
+    const torch::Tensor& block_tables,
+    int64_t max_model_len,
+    int64_t page_bytes,
+    int64_t max_seq_len,
+    bool emit_page_bounds
+) {
+    TORCH_CHECK(q.dim() == 4 && q.stride(3) == 1, "q must be [B, next_n, H, D] with stride(3)==1");
+    TORCH_CHECK(q.scalar_type() == torch::kUInt8 || q.scalar_type() == torch::kFloat8_e4m3fn, "q must be uint8 or float8_e4m3fn");
+    TORCH_CHECK(weights.scalar_type() == torch::kFloat32, "weights must be fp32");
+    TORCH_CHECK(ctx_lens.dim() == 2 && ctx_lens.scalar_type() == torch::kInt32, "ctx_lens must be [B, next_n] int32");
+    TORCH_CHECK(block_tables.dim() == 2 && block_tables.scalar_type() == torch::kInt32 && block_tables.stride(1) == 1,
+                "block_tables must be [B, max_blocks] int32 with stride(1)==1");
+    const int64_t B = q.size(0);
+    const int64_t next_n = q.size(1);
+    const int64_t H = q.size(2);
+    const int64_t D = q.size(3);
+    const int64_t block_size = kv_cache.size(1);
+    const int64_t num_rows = B * next_n;
+    auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(q.device());
+    auto logits = torch::empty({num_rows, max_model_len}, opts_f32);
+    int64_t eff_max_seq = (max_seq_len > 0) ? max_seq_len : std::min<int64_t>(block_tables.size(1) * block_size, max_model_len);
+    int64_t n_tiles_cap = std::min<int64_t>((eff_max_seq + block_size - 1) / block_size, block_tables.size(1));
+    auto page_max = emit_page_bounds
+        ? torch::empty({num_rows, std::max<int64_t>(1, n_tiles_cap)}, opts_f32)
+        : torch::empty({0}, opts_f32);
+    auto page_min = emit_page_bounds
+        ? torch::empty({num_rows, std::max<int64_t>(1, n_tiles_cap)}, opts_f32)
+        : torch::empty({0}, opts_f32);
+    if (B == 0 || n_tiles_cap <= 0) return {logits, page_max, page_min};
+    auto w = weights.is_contiguous() ? weights : weights.contiguous();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(q.get_device()).stream();
+    int rc = ga100_turbo::ga100_fp8_paged_mqa_logits_f32(
+        q.data_ptr(), kv_cache.data_ptr(), w.data_ptr(),
+        ctx_lens.data_ptr(), block_tables.data_ptr(),
+        logits.data_ptr(),
+        emit_page_bounds ? page_max.data_ptr() : nullptr,
+        emit_page_bounds ? page_min.data_ptr() : nullptr,
+        static_cast<int>(B), static_cast<int>(next_n), static_cast<int>(H), static_cast<int>(D),
+        static_cast<int>(block_size), static_cast<int>(max_model_len), static_cast<int>(n_tiles_cap),
+        q.stride(0), q.stride(1), q.stride(2),
+        w.stride(0), ctx_lens.stride(0), ctx_lens.stride(1),
+        block_tables.stride(0), page_bytes, stream);
+    TORCH_CHECK(rc == 0, "ga100_fp8_paged_mqa_logits_f32 failed rc=", rc);
+    return {logits, page_max, page_min};
+}
+
+static void dsa_block_pruned_topk_op(
+    const torch::Tensor& logits,
+    const torch::Tensor& page_max,
+    const torch::Tensor& page_min,
+    const torch::Tensor& ctx_lens_flat,
+    torch::Tensor out_indices,
+    int64_t topk
+) {
+    TORCH_CHECK(logits.dim() == 2 && logits.scalar_type() == torch::kFloat32 && logits.is_contiguous());
+    TORCH_CHECK(page_max.dim() == 2 && page_min.dim() == 2 && page_max.is_contiguous() && page_min.is_contiguous());
+    TORCH_CHECK(out_indices.dim() == 2 && out_indices.scalar_type() == torch::kInt32 && out_indices.is_contiguous());
+    auto ctx = ctx_lens_flat.reshape({-1}).to(torch::kInt32).contiguous();
+    const int64_t num_rows = logits.size(0);
+    if (num_rows == 0) return;
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(logits.get_device()).stream();
+    int rc = ga100_turbo::ga100_dsa_block_pruned_topk_i32(
+        logits.data_ptr(), page_max.data_ptr(), page_min.data_ptr(),
+        ctx.data_ptr(), out_indices.data_ptr(),
+        static_cast<int>(num_rows), static_cast<int>(logits.size(1)),
+        static_cast<int>(page_max.size(1)), static_cast<int>(topk), stream);
+    TORCH_CHECK(rc == 0, "ga100_dsa_block_pruned_topk_i32 failed rc=", rc);
 }
 
 static torch::Tensor allreduce_bf16_op(const torch::Tensor& input) {
@@ -949,6 +1079,9 @@ static torch::Tensor q6_gemv_op(
 TORCH_LIBRARY(ga100_turbo, m) {
     m.def("allreduce_bf16(Tensor input) -> Tensor");
     m.def("ring_allreduce_bf16(Tensor input, int mode) -> Tensor");
+    m.def("ring_allreduce_rmsnorm_bf16(Tensor input, Tensor(a!) residual, Tensor weight, float eps, bool gemma_plus1) -> Tensor");
+    m.def("fp8_paged_mqa_logits(Tensor q, Tensor kv_cache, Tensor weights, Tensor ctx_lens, Tensor block_tables, int max_model_len, int page_bytes, int max_seq_len, bool emit_page_bounds) -> (Tensor, Tensor, Tensor)");
+    m.def("dsa_block_pruned_topk(Tensor logits, Tensor page_max, Tensor page_min, Tensor ctx_lens_flat, Tensor(a!) out_indices, int topk) -> ()");
     m.def("fused_ar_add_rms_bf16(Tensor input, Tensor residual, Tensor weight, float eps, bool gemma_plus1) -> (Tensor, Tensor)");
     m.def("fused_ar_rms_bf16(Tensor input, Tensor weight, float eps, bool gemma_plus1) -> (Tensor, Tensor)");
     m.def("fused_ar_add_rms_inplace_bf16(Tensor(a!) input, Tensor(b!) residual, Tensor weight, float eps, bool gemma_plus1) -> (Tensor(a!), Tensor(b!))");
@@ -973,6 +1106,9 @@ TORCH_LIBRARY(ga100_turbo, m) {
 TORCH_LIBRARY_IMPL(ga100_turbo, CUDA, m) {
     m.impl("allreduce_bf16", allreduce_bf16_op);
     m.impl("ring_allreduce_bf16", ring_allreduce_bf16_op);
+    m.impl("ring_allreduce_rmsnorm_bf16", ring_allreduce_rmsnorm_bf16_op);
+    m.impl("fp8_paged_mqa_logits", fp8_paged_mqa_logits_op);
+    m.impl("dsa_block_pruned_topk", dsa_block_pruned_topk_op);
     m.impl("fused_ar_add_rms_bf16", fused_ar_add_rms_bf16_op);
     m.impl("fused_ar_rms_bf16", fused_ar_rms_bf16_op);
     m.impl("fused_ar_add_rms_inplace_bf16", fused_ar_add_rms_inplace_bf16_op);
@@ -1009,6 +1145,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("connect_ring_comm", &connect_ring_comm);
     m.def("destroy_ring_comm", &destroy_ring_comm);
     m.def("ring_allreduce_bf16_with_handle", &ring_allreduce_bf16_with_handle);
+    m.def("ring_allreduce_rmsnorm_bf16_with_handle", &ring_allreduce_rmsnorm_bf16_with_handle);
+    m.def("fp8_paged_mqa_logits", &fp8_paged_mqa_logits_op);
+    m.def("dsa_block_pruned_topk", &dsa_block_pruned_topk_op);
     m.def("fused_ar_add_rms_inplace_bf16", &fused_ar_add_rms_inplace_bf16_op);
     m.def("marlin_moe_decode_bf16", &marlin_moe_decode_bf16_op);
     m.def("marlin_linear_decode_bf16", &marlin_linear_decode_bf16_op);

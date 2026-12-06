@@ -18,7 +18,7 @@ def register() -> None:
     if _INSTALLED:
         return
     mode = os.environ.get("VLLM_GA100_TURBO", "0").strip().lower()
-    if mode not in ("1", "true", "yes", "on", "kimi", "kimi-tp4"):
+    if mode not in ("1", "true", "yes", "on", "kimi", "kimi-tp4", "dsa"):
         return
     _INSTALLED = True
 
@@ -29,10 +29,18 @@ def register() -> None:
     from . import ops  # noqa: F401
     from .communicator import Ga100TurboAllReduce
 
+    if mode == "dsa":
+        from .dsa_indexer import install_kimi_dsa_indexer_hook
+
+        install_kimi_dsa_indexer_hook()
+        logger.info("[ga100_turbo] SM80 CUDA DSA indexer hook registered (VLLM_GA100_TURBO=dsa)")
+        return
+
     if mode in ("kimi", "kimi-tp4"):
-        from .kimi import install_kimi_collective_hook
+        from .kimi import install_kimi_collective_hook, maybe_install_kimi_dsa_hook
 
         install_kimi_collective_hook(Ga100TurboAllReduce)
+        maybe_install_kimi_dsa_hook()
         logger.info("[ga100_turbo] Kimi FP32-exact P2P Ring hook registered (VLLM_GA100_TURBO=%s)", mode)
         return
 

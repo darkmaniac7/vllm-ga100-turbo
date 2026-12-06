@@ -674,4 +674,261 @@ extern "C" int ga100_ring_allreduce_bf16(
   return static_cast<int>(cudaGetLastError());
 }
 
+
+// ---------------------------------------------------------------------------
+// Fused Row-Parallel RingFID_FP32 / RD_FP32 + Residual Add + RMSNorm (BF16)
+// ---------------------------------------------------------------------------
+// One 256-thread CTA per row (rows <= 36, hidden % 8 == 0, hidden <= 8192).
+// Eliminates the separate RMSNorm kernel launch and 2 HBM passes while keeping
+// exact IEEE-754 FP32 ring accumulation, exact post-residual-round BF16 RMSNorm
+// (standard or Gemma 1+w), zero grid barriers, and 100% CUDA Graph safety.
+template <int R>
+__global__ void __launch_bounds__(256, 2)
+p2p_ring_fid_fp32_rmsnorm_kernel(
+    uint4* __restrict__ self_buf,
+    uint4* __restrict__ next_buf,
+    const uint4* __restrict__ in_ptr,
+    uint4* __restrict__ res_ptr,         // in-place residual [rows, hidden]
+    const uint4* __restrict__ w_ptr,     // rmsnorm weight [hidden]
+    uint4* __restrict__ out_ptr,         // normalized output [rows, hidden]
+    uint32_t* __restrict__ ep,
+    int ring_pos,
+    int rows,
+    int row_packs,
+    int slot_packs,
+    float eps,
+    int gemma_mode
+) {
+  constexpr int kSteps = R - 1;
+  constexpr int kAgBase = 2 * R - 3;
+  constexpr int kTotalSlots = 3 * R - 4;
+
+  const int row = static_cast<int>(blockIdx.x);
+  if (row >= rows) return;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_id = tid >> 5;
+  const int lane = tid & 31;
+
+  __shared__ int sh_stage, sh_dirty;
+  if (tid == 0) {
+    const int st = static_cast<int>(__ldcg(ep + 0));
+    sh_stage = st;
+    sh_dirty = static_cast<int>(__ldcg(ep + 2 + ((st + 2) % 3)));
+  }
+  __syncthreads();
+  const int stage = sh_stage;
+  const int dirty_stage = (stage + 2) % 3;
+  const int dirty_len = sh_dirty;
+  const int64_t st_base = static_cast<int64_t>(stage) * kTotalSlots * slot_packs;
+
+  // Partition each row into R chunks so every CTA handles its row independently.
+  const int base_p = row_packs / R;
+  const int rem_p = row_packs - base_p * R;
+  auto p_start = [&](int p) -> int { return p * base_p + min(p, rem_p); };
+  auto p_len = [&](int p) -> int { return base_p + (p < rem_p ? 1 : 0); };
+  const int max_L = base_p + (rem_p > 0 ? 1 : 0);
+  const int row_slot_off = row * max_L;
+
+  const uint4* row_in = in_ptr + static_cast<int64_t>(row) * row_packs;
+  uint4* row_res = res_ptr + static_cast<int64_t>(row) * row_packs;
+  uint4* row_out = out_ptr + static_cast<int64_t>(row) * row_packs;
+
+  // Step 0 push immediately (BF16)
+  {
+    const int ps = p_start(ring_pos);
+    const int pl = p_len(ring_pos);
+    uint4* dst = next_buf + st_base + row_slot_off;
+    for (int idx = tid; idx < pl; idx += 256) {
+      st_volatile16(dst + idx, sanitize_bf16_16(row_in[ps + idx]));
+    }
+  }
+
+  // Clean dirty stage for our slice while Step 0 flies (global stride across all CTAs)
+  if (dirty_len > 0) {
+    const int gtid = static_cast<int>(blockIdx.x * 256 + tid);
+    const int gstride = static_cast<int>(gridDim.x * 256);
+    const int64_t d_base = static_cast<int64_t>(dirty_stage) * kTotalSlots * slot_packs;
+    const uint4 sent = make_uint4(kSentinel, kSentinel, kSentinel, kSentinel);
+    for (int idx = gtid; idx < dirty_len; idx += gstride) self_buf[d_base + idx] = sent;
+#pragma unroll
+    for (int s = 1; s < kSteps; ++s) {
+      uint4* db = self_buf + d_base + static_cast<int64_t>(1 + 2 * (s - 1)) * slot_packs;
+      for (int idx = gtid; idx < dirty_len; idx += gstride) {
+        db[2 * idx + 0] = sent;
+        db[2 * idx + 1] = sent;
+      }
+    }
+#pragma unroll
+    for (int s = 0; s < kSteps; ++s) {
+      uint4* db = self_buf + d_base + static_cast<int64_t>(kAgBase + s) * slot_packs;
+      for (int idx = gtid; idx < dirty_len; idx += gstride) db[idx] = sent;
+    }
+  }
+
+  // Keep updated residual (h = reduced + residual) in shared memory for this row
+  // (max hidden=8192 -> 1024 uint4 = 16 KiB, fits easily in smem with 0 HBM re-read!).
+  __shared__ __align__(16) uint4 sh_h[1024];
+  float local_ss = 0.0f;
+
+  auto accum_h = [&](int col_pack, uint4 reduced_bf16) {
+    F32Pack sum = f32_add(bf16_to_f32(reduced_bf16), bf16_to_f32(row_res[col_pack]));
+    uint4 h_bf16 = f32_to_bf16(sum);
+    row_res[col_pack] = h_bf16;
+    sh_h[col_pack] = h_bf16;
+    F32Pack hf = bf16_to_f32(h_bf16);
+    local_ss += hf.lo.x * hf.lo.x + hf.lo.y * hf.lo.y + hf.lo.z * hf.lo.z + hf.lo.w * hf.lo.w
+              + hf.hi.x * hf.hi.x + hf.hi.y * hf.hi.y + hf.hi.z * hf.hi.z + hf.hi.w * hf.hi.w;
+  };
+
+  for (int idx = tid; idx < max_L; idx += 256) {
+    const int sidx = row_slot_off + idx;
+    uint4 owned_bf16{};
+#pragma unroll
+    for (int s = 0; s < kSteps; ++s) {
+      const int p_recv = (ring_pos - 1 - s + 2 * R) % R;
+      if (idx < p_len(p_recv)) {
+        F32Pack incoming;
+        if (s == 0) {
+          const uint4* rslot = self_buf + st_base + sidx;
+          uint4 v = ld_volatile16(rslot);
+          while (is_dirty16(v)) v = ld_volatile16(rslot);
+          incoming = bf16_to_f32(v);
+        } else {
+          const uint4* rslot = self_buf + st_base + static_cast<int64_t>(1 + 2 * (s - 1)) * slot_packs + 2 * sidx;
+          incoming = ld_volatile_f32pack_spin(rslot);
+        }
+        F32Pack acc = f32_add(incoming, bf16_to_f32(row_in[p_start(p_recv) + idx]));
+        if (s + 1 < kSteps) {
+          uint4* dslot = next_buf + st_base + static_cast<int64_t>(1 + 2 * s) * slot_packs + 2 * sidx;
+          st_volatile_f32pack(dslot, acc);
+        } else {
+          owned_bf16 = f32_to_bf16(acc);
+          accum_h(p_start(p_recv) + idx, owned_bf16);
+        }
+      }
+    }
+
+    const int p_own = (ring_pos + 1) % R;
+    uint4 ag_send = owned_bf16;
+#pragma unroll
+    for (int s = 0; s < kSteps; ++s) {
+      const int p_send = (p_own - s + 2 * R) % R;
+      const int p_recv = (p_own - s - 1 + 2 * R) % R;
+      if (idx < p_len(p_send)) {
+        uint4* dslot = next_buf + st_base + static_cast<int64_t>(kAgBase + s) * slot_packs + sidx;
+        st_volatile16(dslot, sanitize_bf16_16(ag_send));
+      }
+      if (idx < p_len(p_recv)) {
+        const uint4* rslot = self_buf + st_base + static_cast<int64_t>(kAgBase + s) * slot_packs + sidx;
+        uint4 v = ld_volatile16(rslot);
+        while (is_dirty16(v)) v = ld_volatile16(rslot);
+        accum_h(p_start(p_recv) + idx, v);
+        ag_send = v;
+      }
+    }
+  }
+
+  // Block-wide RMS reduction across 8 warps
+  __shared__ float sh_warp_ss[8];
+#pragma unroll
+  for (int m = 16; m >= 1; m >>= 1) {
+    local_ss += __shfl_xor_sync(0xffffffffu, local_ss, m);
+  }
+  if (lane == 0) sh_warp_ss[warp_id] = local_ss;
+  __syncthreads();
+
+  __shared__ float sh_inv_rms;
+  if (tid == 0) {
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += sh_warp_ss[w];
+    sh_inv_rms = rsqrtf(tot / static_cast<float>(row_packs * 8) + eps);
+  }
+  __syncthreads();
+  const float inv_rms = sh_inv_rms;
+
+  // Normalize from sh_h (zero extra HBM read!) and write out_ptr
+  for (int col = tid; col < row_packs; col += 256) {
+    F32Pack hf = bf16_to_f32(sh_h[col]);
+    F32Pack wf = bf16_to_f32(w_ptr[col]);
+    auto sc = [&](float w) { return gemma_mode ? (1.0f + w) : w; };
+    F32Pack of;
+    of.lo.x = hf.lo.x * inv_rms * sc(wf.lo.x);
+    of.lo.y = hf.lo.y * inv_rms * sc(wf.lo.y);
+    of.lo.z = hf.lo.z * inv_rms * sc(wf.lo.z);
+    of.lo.w = hf.lo.w * inv_rms * sc(wf.lo.w);
+    of.hi.x = hf.hi.x * inv_rms * sc(wf.hi.x);
+    of.hi.y = hf.hi.y * inv_rms * sc(wf.hi.y);
+    of.hi.z = hf.hi.z * inv_rms * sc(wf.hi.z);
+    of.hi.w = hf.hi.w * inv_rms * sc(wf.hi.w);
+    row_out[col] = f32_to_bf16(of);
+  }
+
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) {
+    const uint32_t done = atomicAdd(ep + 1, 1u) + 1u;
+    if (done == static_cast<uint32_t>(gridDim.x)) {
+      ep[1] = 0u;
+      ep[2 + stage] = static_cast<uint32_t>(rows * max_L);
+      ep[0] = static_cast<uint32_t>((stage + 1) % 3);
+      __threadfence();
+    }
+  }
+}
+
+extern "C" int ga100_ring_allreduce_rmsnorm_bf16(
+    void* ptr,
+    const void* inp,
+    void* residual_inout,
+    const void* weight,
+    void* out,
+    int rows,
+    int hidden,
+    float eps,
+    int gemma_mode,
+    cudaStream_t stream
+) {
+  auto* st = reinterpret_cast<RingCommState*>(ptr);
+  if (!st || rows <= 0 || hidden <= 0 || (hidden & 7) != 0 || hidden > 8192) return -1;
+  const int row_packs = hidden / 8;
+  const int ws = st->world_size;
+  const int max_L = (row_packs + ws - 1) / ws;
+  if (static_cast<size_t>(rows) * static_cast<size_t>(max_L) > st->ring_slot_packs) return -2;
+
+  uint4* sb = reinterpret_cast<uint4*>(st->ring_peers[st->rank]);
+  uint4* nb = reinterpret_cast<uint4*>(st->ring_peers[st->ring_next]);
+  if (ws == 2) {
+    p2p_ring_fid_fp32_rmsnorm_kernel<2><<<rows, 256, 0, stream>>>(
+        sb, nb,
+        reinterpret_cast<const uint4*>(inp),
+        reinterpret_cast<uint4*>(residual_inout),
+        reinterpret_cast<const uint4*>(weight),
+        reinterpret_cast<uint4*>(out),
+        st->ring_ep, st->ring_pos, rows, row_packs,
+        static_cast<int>(st->ring_slot_packs), eps, gemma_mode);
+  } else if (ws == 4) {
+    p2p_ring_fid_fp32_rmsnorm_kernel<4><<<rows, 256, 0, stream>>>(
+        sb, nb,
+        reinterpret_cast<const uint4*>(inp),
+        reinterpret_cast<uint4*>(residual_inout),
+        reinterpret_cast<const uint4*>(weight),
+        reinterpret_cast<uint4*>(out),
+        st->ring_ep, st->ring_pos, rows, row_packs,
+        static_cast<int>(st->ring_slot_packs), eps, gemma_mode);
+  } else if (ws == 8) {
+    p2p_ring_fid_fp32_rmsnorm_kernel<8><<<rows, 256, 0, stream>>>(
+        sb, nb,
+        reinterpret_cast<const uint4*>(inp),
+        reinterpret_cast<uint4*>(residual_inout),
+        reinterpret_cast<const uint4*>(weight),
+        reinterpret_cast<uint4*>(out),
+        st->ring_ep, st->ring_pos, rows, row_packs,
+        static_cast<int>(st->ring_slot_packs), eps, gemma_mode);
+  } else {
+    return -3;
+  }
+  return static_cast<int>(cudaGetLastError());
+}
+
 }  // namespace ga100_turbo

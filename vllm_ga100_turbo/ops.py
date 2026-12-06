@@ -28,6 +28,52 @@ def register_fakes() -> None:
     def _fake_ring_allreduce_bf16(inp: torch.Tensor, mode: int) -> torch.Tensor:
         return torch.empty_like(inp)
 
+    @torch.library.register_fake("ga100_turbo::ring_allreduce_rmsnorm_bf16")
+    def _fake_ring_allreduce_rmsnorm_bf16(
+        inp: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        gemma_plus1: bool,
+    ) -> torch.Tensor:
+        return torch.empty_like(inp)
+
+    @torch.library.register_fake("ga100_turbo::fp8_paged_mqa_logits")
+    def _fake_fp8_paged_mqa_logits(
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        weights: torch.Tensor,
+        ctx_lens: torch.Tensor,
+        block_tables: torch.Tensor,
+        max_model_len: int,
+        page_bytes: int,
+        max_seq_len: int,
+        emit_page_bounds: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, next_n = int(q.shape[0]), int(q.shape[1])
+        block_size = int(kv_cache.shape[1]) if kv_cache.dim() >= 2 else 64
+        eff_seq = max_seq_len if max_seq_len > 0 else min(int(block_tables.shape[1]) * block_size, max_model_len)
+        n_tiles = min((eff_seq + block_size - 1) // block_size, int(block_tables.shape[1]))
+        logits = torch.empty((B * next_n, max_model_len), dtype=torch.float32, device=q.device)
+        if emit_page_bounds and B > 0 and n_tiles > 0:
+            pmax = torch.empty((B * next_n, n_tiles), dtype=torch.float32, device=q.device)
+            pmin = torch.empty((B * next_n, n_tiles), dtype=torch.float32, device=q.device)
+        else:
+            pmax = torch.empty((0, 0), dtype=torch.float32, device=q.device)
+            pmin = torch.empty((0, 0), dtype=torch.float32, device=q.device)
+        return logits, pmax, pmin
+
+    @torch.library.register_fake("ga100_turbo::dsa_block_pruned_topk")
+    def _fake_dsa_block_pruned_topk(
+        logits: torch.Tensor,
+        page_max: torch.Tensor,
+        page_min: torch.Tensor,
+        ctx_lens_flat: torch.Tensor,
+        out_indices: torch.Tensor,
+        topk: int,
+    ) -> None:
+        return None
+
     @torch.library.register_fake("ga100_turbo::fused_ar_add_rms_bf16")
     def _fake_fused_ar_add_rms_bf16(
         inp: torch.Tensor,

@@ -2,7 +2,7 @@
 # Builds _C_ga100_turbo for both container ABIs (vLLM 0.34 Py3.14 and vLLM 0.32 Py3.12).
 set -e
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-OBJS="/repo/build/ga100_marlin_moe_decode.o /repo/build/ga100_bf16_gemv.o /repo/build/ga100_q8_gemv.o /repo/build/ga100_v4_decode.o /repo/build/ga100_p2p_ring_ar.o"
+OBJS="/repo/build/ga100_marlin_moe_decode.o /repo/build/ga100_bf16_gemv.o /repo/build/ga100_q8_gemv.o /repo/build/ga100_v4_decode.o /repo/build/ga100_p2p_ring_ar.o /repo/build/ga100_dsa_indexer.o"
 build() {
   local img="$1" std="$2"
   docker run --rm -v "$REPO:/repo" --entrypoint bash "$img" -c "
