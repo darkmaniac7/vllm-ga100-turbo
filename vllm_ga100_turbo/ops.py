@@ -88,6 +88,34 @@ def register_fakes() -> None:
     ) -> None:
         return None
 
+    @torch.library.register_fake("ga100_turbo::dsa_decode_logits_v6")
+    def _fake_dsa_decode_logits_v6(
+        q: torch.Tensor,
+        kv_cache: torch.Tensor,
+        weights: torch.Tensor,
+        ctx_lens: torch.Tensor,
+        block_tables: torch.Tensor,
+        max_model_len: int,
+        max_seq_len: int,
+        num_sms: int,
+        ctas_n: int,
+        variant: int,
+        skip_ctx: int = 0,
+    ) -> torch.Tensor:
+        return torch.empty((int(q.shape[0]), max_model_len), dtype=torch.float32, device=q.device)
+
+    @torch.library.register_fake("ga100_turbo::dsa_decode_topk_v6")
+    def _fake_dsa_decode_topk_v6(
+        logits: torch.Tensor,
+        row_ends: torch.Tensor,
+        out_indices: torch.Tensor,
+        topk: int,
+        num_sms: int,
+        row_starts=None,
+        mode: int = 0,
+    ) -> None:
+        return None
+
     @torch.library.register_fake("ga100_turbo::fused_ar_add_rms_bf16")
     def _fake_fused_ar_add_rms_bf16(
         inp: torch.Tensor,

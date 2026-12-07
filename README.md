@@ -134,6 +134,37 @@ All decode kernels were verified inside `torch.cuda.CUDAGraph` (never eager disp
 - **Standard `VLLM_GA100_TURBO=1` TP4 Speedups (4x A100 80 GB PCIe, `test_sm80_allreduce_parity.py`):** Automatically uses BAR1 P2P Ring on homogeneous single-socket quads (`VLLM_GA100_TURBO_P2P_RING=1`), reaching **`10.3 us`** (`7.16x` vs NCCL) at `B=1 dim=2048`, **`10.7 us`** (`8.40x`) at `B=1 dim=4096`, **`12.0 us`** (`6.04x` vs NCCL, `2.09x` vs v4 sysmem) at `B=4 dim=2048`, **`18.9 us`** (`6.22x` vs NCCL, `1.65x` vs v4) at `B=4 dim=4096`, and **`22.8 us`** (`3.93x` vs NCCL, `1.97x` vs v4) at `B=8 dim=4096`.
 - **Open-Source Driver Parity:** Verified end-to-end on both proprietary NVIDIA drivers and the open-source Rust kernel driver ([nvdriver](https://github.com/darkmaniac7/nvdriver-ga100-cmp) `nvidia_rs.ko`) on 8x A100 80 GB PCIe (`11.06 us` at `1x3584`, `16.64 us` at `4x3584`, `21.35 us` at `4x7168`, `32.87 us` at `12x7168`, zero Xids).
 
+### SM80 / SM120 Decode DSA Indexer: Shared-Page Logits and Exact Deterministic Top-K (`v6`)
+
+- **Why:** a serving engine captures its decode CUDA graphs at the longest context, so the stock indexer always launches its worst-case grid, loads and dequantizes every 64-key page once per speculative row, and spends half of its time or more in the top-k. The stock top-k also hands out output slots with an atomic counter: the same logits give the same set in a different order on every call, the sparse attention sums its keys in that order, and a cold prompt longer than top-k tokens is not repeatable.
+- **`dsa_decode_logits_v6` (`csrc/ga100_dsa_decode_v6.cu`), flattened rows `[rows, 1, 32, 128]` over 64-key FP8 pages:**
+  - Every warp pins all 32 heads of its query row (the `v5.3` core: each `ldmatrix.x4` of K feeds 4 `mma.m16n8k16`, register-only 32-head reduction); all rows of a CTA share **one load and one `e4m3 -> bf16` dequant** of each page.
+  - Strided split-K driven by the context read on the device, with an early exit for CTAs that own no page: a launch frozen at 393,216 keys stays balanced at 2K.
+  - Exact for mixed batches: rows of different requests (including requests that share a cached prefix of pages) take a per-page leader loop that loads each distinct physical page once.
+  - Rows whose every key is selected anyway (context `<=` top-k) are not computed. Pages that are only 4-byte aligned are read with 32-bit loads.
+  - The CTA layout per row count comes from a measured per-architecture plan (`_DECODE_V6_PLAN`); `VLLM_GA100_TURBO_DSA_DECODE_V6_VARIANT` and `..._MIN_ROWS` override it.
+- **`dsa_decode_topk_v6`:** exact top-k (`k <= 2048`) in three launches: a gate from at most 8,192 samples per row, a many-CTA survivor compaction, and a per-row radix select. The result is the exact top-k with **ties at the k-th value to the lowest indices, in ascending index order**. A row whose survivors fall outside `[k, 8192]` is selected exactly from its full logits row inside the same launch (no host branch, no approximate path). 1,024-thread CTAs serve the few rows of a decode step, 256-thread CTAs a call with more rows than SMs; optional per-row starts make it a drop-in for the prefill top-k.
+- **Switches:** `VLLM_GA100_TURBO_DSA_DECODE_V6=1` (decode logits + top-k), `VLLM_GA100_TURBO_DSA_PREFILL_TOPK=v6` (prefill top-k through the same selection).
+- **Verification:** `tests/test_dsa_decode_v6.py` on an A100 80 GB PCIe and an RTX PRO 6000 Blackwell: logits against a float64 reference and against stock flattened Triton (`max_rel <= 2.1e-7`), `-inf` tails, the 2,047 / 2,048 / 2,049 and 8,192 / 8,193 boundaries, 1 to 20 rows, mixed and shared-prefix page tables with a randomized stress of the leader loop, CUDA graph replay at contexts other than the captured one, gates that miss in both directions. The selection is bit-identical to the serving fork's tie fix + ascending sort on every shape tested, with both CTA sizes. `tests/model_dsa_decode_v6.py` checks the index logic of the data path, the page loop and the top-k on the CPU.
+
+Per DSA layer, logits + top-k, microseconds, launched as a serving engine launches them (graph captured at 393,216 keys):
+
+| GPU | Rows | 8K | 32K | 131K | 393K |
+|---|---:|---:|---:|---:|---:|
+| A100 80 GB PCIe (SM80) | 3 | `40.8 -> 30.5` (**1.34x**) | `66.2 -> 42.9` (**1.54x**) | `94.0 -> 67.2` (**1.40x**) | `151.4 -> 122.7` (**1.23x**) |
+| A100 80 GB PCIe (SM80) | 4 | `41.2 -> 32.2` (**1.28x**) | `68.3 -> 46.6` (**1.47x**) | `104.3 -> 75.1` (**1.39x**) | `184.3 -> 140.3` (**1.31x**) |
+| A100 80 GB PCIe (SM80) | 5 | `41.3 -> 35.7` (**1.16x**) | `70.1 -> 46.3` (**1.51x**) | `118.0 -> 85.4` (**1.38x**) | `212.0 -> 173.2` (**1.22x**) |
+| A100 80 GB PCIe (SM80) | 8 | `49.8 -> 40.5` (**1.23x**) | `102.8 -> 53.3` (**1.93x**) | `173.3 -> 99.3` (**1.75x**) | `324.8 -> 210.8` (**1.54x**) |
+| RTX PRO 6000 Blackwell (SM120) | 4 | `22.5 -> 20.5` (**1.10x**) | `36.9 -> 27.2` (**1.35x**) | `55.3 -> 41.0` (**1.35x**) | `104.3 -> 78.8` (**1.32x**) |
+| RTX PRO 6000 Blackwell (SM120) | 8 | `22.5 -> 22.5` (1.00x) | `39.0 -> 32.8` (**1.19x**) | `73.7 -> 53.4` (**1.38x**) | `185.8 -> 124.6` (**1.49x**) |
+
+At contexts up to top-k keys the logits are skipped and a layer costs `7.7 us` instead of `24.1 us` on the A100. With one or two rows the per-row Triton logits stay in use where they are as fast (the plan's `min_rows`); the selection serves every row count.
+
+- **End-to-End 10-GPU Serving Impact (8x A100 80 GB PCIe + 2x RTX PRO 6000 Blackwell, Kimi K3.1 Pro, 384K context, 24 DSA layers):**
+  - Decode, sum of the five stage forwards of a four-row step: `42.71 -> 42.63 ms` at 2K, `43.96 -> 43.45 ms` at 32K (`-1.2%`), `44.64 -> 44.26 ms` at 131K (`-0.8%`).
+  - Cold prompts are repeatable: top-5 log probabilities bit-identical over 4 cold repeats at each of 20 prompt lengths from 1 to 32,768 tokens. With the stock top-k they differ from 2,049 tokens on (by up to `0.44`).
+  - The prefill selection costs time: cold prefill about unchanged at 32K, about `+1%` at 131K and `+2%` at 380K. It has its own switch.
+
 ### SM80 / SM120 CUDA Prefill MQA Logits (`v5.3`)
 
 - **Register-Pinned 1-Warp-Per-Row FP8 Prefill MQA Logits (`csrc/ga100_dsa_prefill_mqa.cu`):**

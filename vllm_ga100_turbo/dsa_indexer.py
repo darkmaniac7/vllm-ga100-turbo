@@ -11,6 +11,15 @@ on SM80 (A100 / CMP 170HX) with:
 
 Supports Kimi K3.1 Pro (H=32, D=128, topk=2048, block_size=64, strided BLHNC pages)
 and GLM-5 / DeepSeek sparse DSA shapes (H in {16, 32, 64}, D in {64, 128}).
+
+v6 (SM80 + SM120, H=32, D=128), opt-in with VLLM_GA100_TURBO_DSA_DECODE_V6=1:
+  3. Decode: dsa_decode_logits_v6 (flattened speculative rows share one load and one dequant of
+     each key page, split-K grid driven by the device-side context so a launch frozen inside a
+     CUDA graph stays balanced, CTA layout per row count from a measured per-architecture plan)
+     + dsa_decode_topk_v6 (exact many-CTA top-k: ties at the k-th value to the lowest indices,
+     ascending indices, exact in-kernel fallback).
+  4. Prefill: VLLM_GA100_TURBO_DSA_PREFILL_TOPK=v6 routes the prefill top-k through the same
+     exact selection (repeatable index order, so cold long prompts are repeatable).
 """
 from __future__ import annotations
 
@@ -82,6 +91,184 @@ def _can_use_cuda_mqa(q: torch.Tensor, kv_cache: torch.Tensor) -> bool:
         return False
     cap = torch.cuda.get_device_capability(q.device)
     return cap == (8, 0)
+
+
+_DECODE_V6_MAX_TOPK = 2048
+_DECODE_V6_MAX_LEN = 1 << 20
+
+
+def _env_on(name: str, default: str) -> bool:
+    return os.environ.get(name, default).strip().lower() not in ("0", "false", "no", "off", "stock")
+
+
+def _num_sms(device: torch.device) -> int:
+    return int(torch.cuda.get_device_properties(device).multi_processor_count)
+
+
+def can_use_decode_v6(
+    q_rows: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    topk_dst: torch.Tensor,
+    topk: int,
+    max_model_len: int,
+) -> bool:
+    """Whether the v6 decode kernels serve this call exactly: flattened rows [rows, 1, 32, 128]
+    over 64-key pages on SM80 or SM120, top-k <= 2048 into a contiguous [rows, topk] int32 slice."""
+    # Opt-in: the kernels and ops are verified on SM80 and SM120 (tests/test_dsa_decode_v6.py) and
+    # serve Kimi K3.1 through an equivalent overlay hook; this plugin's own dispatch below has not
+    # run inside a serving engine yet.
+    if not _env_on("VLLM_GA100_TURBO_DSA_DECODE_V6", "0"):
+        return False
+    if not (q_rows.is_cuda and kv_cache.is_cuda) or q_rows.dim() != 4 or kv_cache.dim() != 3:
+        return False
+    rows = int(q_rows.shape[0])
+    if int(q_rows.shape[1]) != 1 or tuple(q_rows.shape[2:]) != (32, 128) or q_rows.stride(3) != 1:
+        return False
+    if q_rows.dtype not in (torch.uint8, torch.float8_e4m3fn):
+        return False
+    if kv_cache.dtype != torch.uint8 or int(kv_cache.shape[1]) != 64 or int(kv_cache.shape[2]) != 132:
+        return False
+    if kv_cache.stride(1) != 132 or kv_cache.stride(2) != 1:
+        return False
+    if not 0 < int(topk) <= _DECODE_V6_MAX_TOPK or not 0 < int(max_model_len) <= _DECODE_V6_MAX_LEN:
+        return False
+    if int(max_model_len) % 4:
+        return False
+    if seq_lens.dtype != torch.int32 or seq_lens.numel() != rows or not seq_lens.is_contiguous():
+        return False
+    if block_table.dtype != torch.int32 or int(block_table.shape[0]) < rows or block_table.stride(1) != 1:
+        return False
+    if weights.dtype != torch.float32 or int(weights.shape[0]) < rows:
+        return False
+    if topk_dst.dtype != torch.int32 or tuple(topk_dst.shape) != (rows, int(topk)) or not topk_dst.is_contiguous():
+        return False
+    return torch.cuda.get_device_capability(q_rows.device) in ((8, 0), (12, 0))
+
+
+# Decode logits launch plan per architecture, from timings on an A100 80 GB PCIe and an RTX PRO
+# 6000 Blackwell at the launches a serving engine makes (graphs captured at max_model_len):
+#   min_rows: fewest flattened rows whose logits take the v6 kernel (below it the per-row Triton
+#             kernel serves the logits; the v6 top-k serves every row count);
+#   variants: ((max rows, kernel variant), ...), first match wins, 0 (the kernel's own choice)
+#             past the last entry.
+_DECODE_V6_PLAN = {
+    (8, 0): dict(min_rows=2, variants=((8, 10),)),
+    (12, 0): dict(min_rows=3, variants=((4, 3), (8, 10),)),
+}
+
+
+def decode_v6_logits_min_rows(device: torch.device) -> int:
+    """Fewest flattened decode rows whose logits take the v6 kernel
+    (VLLM_GA100_TURBO_DSA_DECODE_V6_MIN_ROWS overrides the plan)."""
+    override = int(os.environ.get("VLLM_GA100_TURBO_DSA_DECODE_V6_MIN_ROWS", "0"))
+    if override > 0:
+        return override
+    return _DECODE_V6_PLAN[torch.cuda.get_device_capability(device)]["min_rows"]
+
+
+def decode_v6_logits_variant(device: torch.device, rows: int) -> int:
+    """Launch variant of the v6 logits kernel for this row count
+    (VLLM_GA100_TURBO_DSA_DECODE_V6_VARIANT=<n> forces one for every count)."""
+    forced = os.environ.get("VLLM_GA100_TURBO_DSA_DECODE_V6_VARIANT", "plan").strip().lower()
+    if forced not in ("", "plan"):
+        return int(forced)
+    for max_rows, variant in _DECODE_V6_PLAN[torch.cuda.get_device_capability(device)]["variants"]:
+        if rows <= max_rows:
+            return variant
+    return 0
+
+
+def dsa_decode_logits_v6(
+    q_rows: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    max_model_len: int,
+    max_seq_len: Optional[int] = None,
+    variant: int = 0,
+    ctas_n: int = 0,
+    skip_ctx: int = 0,
+) -> torch.Tensor:
+    """Logits [rows, max_model_len] of flattened decode rows (see csrc/ga100_dsa_decode_v6.cu).
+    Rows whose context is at most skip_ctx are not computed: pass the top-k size when
+    dsa_decode_topk_v6 follows (it selects every key of such rows without reading logits)."""
+    q_u8 = q_rows.view(torch.uint8) if q_rows.dtype != torch.uint8 else q_rows
+    return torch.ops.ga100_turbo.dsa_decode_logits_v6(
+        q_u8, kv_cache, weights, seq_lens, block_table, int(max_model_len),
+        int(max_seq_len) if max_seq_len is not None else 0,
+        _num_sms(q_u8.device), int(ctas_n), int(variant), int(skip_ctx),
+    )
+
+
+def dsa_decode_topk_v6(
+    logits: torch.Tensor,
+    row_ends: torch.Tensor,
+    out_indices: torch.Tensor,
+    topk: int,
+    row_starts: Optional[torch.Tensor] = None,
+    mode: int = 0,
+) -> None:
+    """Exact top-k of logits[r, row_starts[r]:row_ends[r]] into out_indices (indices relative to
+    the row start): ties at the k-th value to the lowest indices, ascending indices, -1 fill.
+    mode 0 picks the CTA size by row count (1024 threads per row up to one row per SM, else 256);
+    1 and 2 force one of them (same result)."""
+    torch.ops.ga100_turbo.dsa_decode_topk_v6(
+        logits, row_ends, out_indices, int(topk), _num_sms(logits.device), row_starts, int(mode)
+    )
+
+
+def install_exact_prefill_topk() -> bool:
+    """VLLM_GA100_TURBO_DSA_PREFILL_TOPK=v6: route the prefill stage of vLLM's sparse indexer top-k
+    (SparseIndexerTopk.forward_prefill) through the exact v6 selection.
+
+    The stock per-row kernel hands out output slots with an atomic counter: the same logits give
+    the same set in a different order on every call, the sparse attention sums its keys in that
+    order, and a cold prompt longer than top-k tokens is not repeatable. The v6 selection returns
+    ascending indices with ties at the k-th value to the lowest indices."""
+    if os.environ.get("VLLM_GA100_TURBO_DSA_PREFILL_TOPK", "stock").strip().lower() != "v6":
+        return False
+    try:
+        from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
+    except Exception as e:
+        logger.debug("[ga100_turbo.dsa] exact prefill top-k hook skipped: %s", e)
+        return False
+    if getattr(SparseIndexerTopk, "_ga100_turbo_prefill_v6", False):
+        return True
+    orig_forward_prefill = SparseIndexerTopk.forward_prefill
+
+    def forward_prefill(self, logits, row_starts, row_ends, topk_indices, topk_tokens):
+        rows = int(logits.shape[0])
+        usable = (
+            logits.is_cuda
+            and logits.dtype == torch.float32
+            and logits.dim() == 2
+            and logits.is_contiguous()
+            and 0 < int(topk_tokens) <= _DECODE_V6_MAX_TOPK
+            and 0 < int(logits.shape[1]) <= _DECODE_V6_MAX_LEN
+            and row_ends.dtype == torch.int32
+            and row_ends.numel() == rows
+            and row_ends.is_contiguous()
+            and (
+                row_starts is None
+                or (row_starts.dtype == torch.int32 and row_starts.numel() == rows and row_starts.is_contiguous())
+            )
+            and topk_indices.dtype == torch.int32
+            and tuple(topk_indices.shape) == (rows, int(topk_tokens))
+            and topk_indices.is_contiguous()
+            and torch.cuda.get_device_capability(logits.device) in ((8, 0), (12, 0))
+        )
+        if not usable:
+            return orig_forward_prefill(self, logits, row_starts, row_ends, topk_indices, topk_tokens)
+        dsa_decode_topk_v6(logits, row_ends, topk_indices, int(topk_tokens), row_starts=row_starts)
+
+    SparseIndexerTopk.forward_prefill = forward_prefill
+    SparseIndexerTopk._ga100_turbo_prefill_v6 = True
+    logger.info("[ga100_turbo.dsa] Installed the exact v6 selection on SparseIndexerTopk.forward_prefill")
+    return True
 
 
 def fp8_paged_mqa_logits_cuda(
@@ -181,7 +368,7 @@ def install_kimi_dsa_indexer_hook() -> bool:
     use_pruned_topk = os.environ.get("VLLM_GA100_TURBO_DSA_TOPK", "0").strip().lower() not in (
         "0", "false", "no", "off"
     )
-    installed_any = False
+    installed_any = install_exact_prefill_topk()
 
     # 1. Hook Kimi K3.1 sm80_dsa._score_decode and sm80_paged_mqa_logits
     try:
@@ -212,6 +399,40 @@ def install_kimi_dsa_indexer_hook() -> bool:
                 metadata, kv_cache, q, weights, topk_tokens, max_model_len,
                 topk_indices_buffer, topk_backend,
             ):
+                decode = metadata.decode
+                if (
+                    decode is not None
+                    and not getattr(kimi_dsa.envs, "VLLM_INDEXER_DSA_REF", False)
+                    and decode.global_seq_lens is None
+                    and decode.indices is None
+                    and metadata.num_decode_tokens > 0
+                    and not decode.requires_padding
+                    and metadata.num_decode_tokens % decode.decode_lens.shape[0] == 0
+                    and int(topk_tokens) > 0
+                    and q.dim() == 3
+                ):
+                    rows = decode.decode_lens.shape[0]
+                    q_rows = q[: metadata.num_decode_tokens].reshape(rows, -1, *q.shape[1:])
+                    seq_lens = decode.seq_lens[:rows]
+                    topk_dst = topk_indices_buffer[:rows, :topk_tokens]
+                    if can_use_decode_v6(
+                        q_rows, kv_cache, weights, seq_lens, decode.block_table,
+                        topk_dst, int(topk_tokens), int(max_model_len),
+                    ):
+                        if rows >= decode_v6_logits_min_rows(q_rows.device):
+                            logits = dsa_decode_logits_v6(
+                                q_rows, kv_cache, weights, seq_lens, decode.block_table,
+                                max_model_len, max_seq_len=metadata.max_seq_len,
+                                variant=decode_v6_logits_variant(q_rows.device, rows),
+                                skip_ctx=int(topk_tokens),
+                            )
+                        else:
+                            logits = orig_mqa(
+                                q_rows, kv_cache, weights[:rows], seq_lens, decode.block_table,
+                                max_model_len, max_seq_len=metadata.max_seq_len,
+                            )
+                        dsa_decode_topk_v6(logits, seq_lens, topk_dst, int(topk_tokens))
+                        return
                 if (
                     not use_pruned_topk
                     or getattr(kimi_dsa.envs, "VLLM_INDEXER_DSA_REF", False)

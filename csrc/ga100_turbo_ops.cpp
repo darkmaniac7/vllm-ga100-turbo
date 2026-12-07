@@ -3,6 +3,7 @@
 #include <cuda_runtime_api.h>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -176,6 +177,21 @@ extern "C" int ga100_dsa_block_pruned_topk_i32(
     const void* logits_f32, const void* page_max_f32, const void* page_min_f32,
     const void* ctx_i32, void* out_idx_i32,
     int num_rows, int max_model_len, int n_tiles_cap, int topk, cudaStream_t stream);
+
+extern "C" int ga100_dsa_decode_logits_v6(
+    const void* q_u8, const void* kv_u8, const void* weights_f32, const void* ctx_i32,
+    const void* bt_i32, void* out_f32, int num_rows, int H, int D, int block_size,
+    int max_model_len, int n_tiles_cap, int num_pages, int skip_ctx,
+    int64_t stride_qb, int64_t stride_qh, int64_t stride_wm, int64_t stride_ctx,
+    int64_t stride_bt, int64_t page_bytes, int num_sms, int ctas_n_override, int variant,
+    cudaStream_t stream);
+
+extern "C" int ga100_dsa_decode_topk_v6_workspace_words(int max_len);
+
+extern "C" int ga100_dsa_decode_topk_v6(
+    const void* logits_f32, const void* starts_i32, const void* ends_i32, void* out_idx_i32,
+    void* workspace_i32, int num_rows, int64_t stride0, int max_len, int topk, int num_sms, int mode,
+    cudaStream_t stream);
 } // namespace ga100_turbo
 
 static void* g_active_tp_comm = nullptr;
@@ -531,6 +547,122 @@ static torch::Tensor fp8_prefill_mqa_logits_op(
         static_cast<int>(num_sms), stream);
     TORCH_CHECK(rc == 0, "ga100_fp8_prefill_mqa_logits_f32 failed rc=", rc);
     return out;
+}
+
+// Flattened decode rows: q [rows, 32, 128] or [rows, 1, 32, 128] e4m3 bytes, kv_cache
+// [pages, 64, 132] uint8 (a strided page view is fine), weights [rows, 32] fp32, ctx_lens [rows]
+// or [rows, 1] int32, block_tables [rows, max_pages] int32. Returns [rows, max_model_len] fp32.
+// Rows with ctx <= skip_ctx are not computed (pass the top-k size when dsa_decode_topk_v6 follows).
+static torch::Tensor dsa_decode_logits_v6_op(
+    const torch::Tensor& q,
+    const torch::Tensor& kv_cache,
+    const torch::Tensor& weights,
+    const torch::Tensor& ctx_lens,
+    const torch::Tensor& block_tables,
+    int64_t max_model_len,
+    int64_t max_seq_len,
+    int64_t num_sms,
+    int64_t ctas_n,
+    int64_t variant,
+    int64_t skip_ctx
+) {
+    TORCH_CHECK(q.is_cuda() && kv_cache.is_cuda() && weights.is_cuda() && ctx_lens.is_cuda() && block_tables.is_cuda(),
+                "all inputs must be CUDA tensors");
+    auto q8 = (q.scalar_type() == torch::kUInt8) ? q : q.view(torch::kUInt8);
+    if (q8.dim() == 4) {
+        TORCH_CHECK(q8.size(1) == 1, "flattened decode rows expected: q [rows, 1, H, D]");
+        q8 = q8.select(1, 0);
+    }
+    TORCH_CHECK(q8.dim() == 3 && q8.stride(2) == 1, "q must be [rows, H, D] with a contiguous last dim");
+    const int64_t rows = q8.size(0);
+    const int64_t H = q8.size(1);
+    const int64_t D = q8.size(2);
+    TORCH_CHECK(kv_cache.scalar_type() == torch::kUInt8 && kv_cache.dim() == 3,
+                "kv_cache must be [pages, block, D + 4] uint8");
+    const int64_t pages = kv_cache.size(0);
+    const int64_t block = kv_cache.size(1);
+    const int64_t entry = kv_cache.size(2);
+    TORCH_CHECK(entry == D + 4 && kv_cache.stride(1) == entry && kv_cache.stride(2) == 1,
+                "a kv_cache page must be contiguous [block, D + 4]");
+    int64_t page_bytes = kv_cache.stride(0);
+    if (pages <= 1 || page_bytes < block * entry) page_bytes = std::max<int64_t>(page_bytes, block * entry);
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) % 4) == 0 && page_bytes % 4 == 0,
+                "kv_cache pages must be 4-byte aligned");
+    auto w = weights.is_contiguous() ? weights : weights.contiguous();
+    TORCH_CHECK(w.scalar_type() == torch::kFloat32 && w.dim() == 2 && w.size(0) >= rows && w.size(1) == H,
+                "weights must be [rows, H] fp32");
+    auto ctx = ctx_lens.reshape({-1});
+    TORCH_CHECK(ctx.scalar_type() == torch::kInt32 && ctx.numel() >= rows, "ctx_lens must be int32, one entry per row");
+    TORCH_CHECK(block_tables.scalar_type() == torch::kInt32 && block_tables.dim() == 2 &&
+                block_tables.size(0) >= rows && block_tables.stride(1) == 1,
+                "block_tables must be [rows, max_pages] int32 with stride(1)==1");
+    TORCH_CHECK(max_model_len > 0 && max_model_len < (int64_t(1) << 30), "bad max_model_len");
+    auto out = torch::empty({rows, max_model_len}, torch::TensorOptions().dtype(torch::kFloat32).device(q8.device()));
+    if (rows == 0 || pages == 0) return out;
+    const int64_t seq_cap = max_seq_len > 0 ? std::min(max_seq_len, max_model_len) : max_model_len;
+    const int64_t n_tiles_cap = std::min<int64_t>((seq_cap + block - 1) / block, block_tables.size(1));
+    if (n_tiles_cap <= 0) return out;
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(q8.get_device()).stream();
+    int rc = ga100_turbo::ga100_dsa_decode_logits_v6(
+        q8.data_ptr(), kv_cache.data_ptr(), w.data_ptr(), ctx.data_ptr(), block_tables.data_ptr(),
+        out.data_ptr(), static_cast<int>(rows), static_cast<int>(H), static_cast<int>(D),
+        static_cast<int>(block), static_cast<int>(max_model_len), static_cast<int>(n_tiles_cap),
+        static_cast<int>(pages), static_cast<int>(skip_ctx), q8.stride(0), q8.stride(1), w.stride(0), ctx.stride(0),
+        block_tables.stride(0), page_bytes, static_cast<int>(num_sms), static_cast<int>(ctas_n),
+        static_cast<int>(variant), stream);
+    TORCH_CHECK(rc == 0, "ga100_dsa_decode_logits_v6 failed or unsupported shape rc=", rc);
+    return out;
+}
+
+// Exact top-k of logits[r, row_starts[r]:row_ends[r]) into out_indices[r, 0:topk] (row_starts
+// optional: 0): indices relative to the row start, ties at the k-th value to the lowest indices,
+// ascending, -1 fill when a row has fewer than topk keys.
+static void dsa_decode_topk_v6_op(
+    const torch::Tensor& logits,
+    const torch::Tensor& row_ends,
+    torch::Tensor out_indices,
+    int64_t topk,
+    int64_t num_sms,
+    const std::optional<torch::Tensor>& row_starts,
+    int64_t mode
+) {
+    TORCH_CHECK(logits.is_cuda() && row_ends.is_cuda() && out_indices.is_cuda(), "all inputs must be CUDA tensors");
+    TORCH_CHECK(logits.scalar_type() == torch::kFloat32 && logits.dim() == 2 && logits.stride(1) == 1,
+                "logits must be [rows, width] fp32 with a contiguous last dim");
+    const int64_t rows = logits.size(0);
+    const int64_t width = logits.size(1);
+    auto ends = row_ends.reshape({-1});
+    TORCH_CHECK(ends.scalar_type() == torch::kInt32 && ends.numel() >= rows && (rows <= 1 || ends.stride(0) == 1),
+                "row_ends must be contiguous int32, one entry per row");
+    TORCH_CHECK(out_indices.scalar_type() == torch::kInt32 && out_indices.dim() == 2 &&
+                out_indices.size(0) >= rows && out_indices.size(1) == topk && out_indices.is_contiguous(),
+                "out_indices must be contiguous [rows, topk] int32");
+    if (rows == 0) return;
+    torch::Tensor starts;
+    if (row_starts.has_value()) {
+        starts = row_starts->reshape({-1});
+        TORCH_CHECK(starts.is_cuda() && starts.scalar_type() == torch::kInt32 && starts.numel() >= rows &&
+                    (rows <= 1 || starts.stride(0) == 1), "row_starts must be contiguous int32, one entry per row");
+    }
+    // Rows go through in batches so the scratch (16,386 + width / 32 words per row) stays small:
+    // a 1,536-row prefill sub-call would otherwise need over 100 MiB next to its logits.
+    constexpr int64_t kBatchRows = 512;
+    const int64_t batch = std::min(rows, kBatchRows);
+    const int words = ga100_turbo::ga100_dsa_decode_topk_v6_workspace_words(static_cast<int>(width));
+    auto ws = torch::empty({batch, words}, torch::TensorOptions().dtype(torch::kInt32).device(logits.device()));
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(logits.get_device()).stream();
+    const int64_t stride0 = rows > 1 ? logits.stride(0) : width;
+    int rc = 0;
+    for (int64_t r0 = 0; r0 < rows && rc == 0; r0 += kBatchRows) {
+        const int64_t n = std::min(kBatchRows, rows - r0);
+        rc = ga100_turbo::ga100_dsa_decode_topk_v6(
+            logits.data_ptr<float>() + r0 * stride0,
+            row_starts.has_value() ? starts.data_ptr<int32_t>() + r0 : nullptr,
+            ends.data_ptr<int32_t>() + r0, out_indices.data_ptr<int32_t>() + r0 * topk, ws.data_ptr(),
+            static_cast<int>(n), stride0, static_cast<int>(width), static_cast<int>(topk),
+            static_cast<int>(num_sms), static_cast<int>(mode), stream);
+    }
+    TORCH_CHECK(rc == 0, "ga100_dsa_decode_topk_v6 failed or unsupported shape rc=", rc);
 }
 
 static void dsa_block_pruned_topk_op(
@@ -1131,6 +1263,8 @@ TORCH_LIBRARY(ga100_turbo, m) {
     m.def("fp8_paged_mqa_logits(Tensor q, Tensor kv_cache, Tensor weights, Tensor ctx_lens, Tensor block_tables, int max_model_len, int page_bytes, int max_seq_len, bool emit_page_bounds) -> (Tensor, Tensor, Tensor)");
     m.def("fp8_prefill_mqa_logits(Tensor q, Tensor k, Tensor k_scale, Tensor weights, Tensor cu_seqlen_ks, Tensor cu_seqlen_ke, int tiles_per_prog, int variant, int num_sms) -> Tensor");
     m.def("dsa_block_pruned_topk(Tensor logits, Tensor page_max, Tensor page_min, Tensor ctx_lens_flat, Tensor(a!) out_indices, int topk) -> ()");
+    m.def("dsa_decode_logits_v6(Tensor q, Tensor kv_cache, Tensor weights, Tensor ctx_lens, Tensor block_tables, int max_model_len, int max_seq_len, int num_sms, int ctas_n, int variant, int skip_ctx=0) -> Tensor");
+    m.def("dsa_decode_topk_v6(Tensor logits, Tensor row_ends, Tensor(a!) out_indices, int topk, int num_sms, Tensor? row_starts=None, int mode=0) -> ()");
     m.def("fused_ar_add_rms_bf16(Tensor input, Tensor residual, Tensor weight, float eps, bool gemma_plus1) -> (Tensor, Tensor)");
     m.def("fused_ar_rms_bf16(Tensor input, Tensor weight, float eps, bool gemma_plus1) -> (Tensor, Tensor)");
     m.def("fused_ar_add_rms_inplace_bf16(Tensor(a!) input, Tensor(b!) residual, Tensor weight, float eps, bool gemma_plus1) -> (Tensor(a!), Tensor(b!))");
@@ -1159,6 +1293,8 @@ TORCH_LIBRARY_IMPL(ga100_turbo, CUDA, m) {
     m.impl("fp8_paged_mqa_logits", fp8_paged_mqa_logits_op);
     m.impl("fp8_prefill_mqa_logits", fp8_prefill_mqa_logits_op);
     m.impl("dsa_block_pruned_topk", dsa_block_pruned_topk_op);
+    m.impl("dsa_decode_logits_v6", dsa_decode_logits_v6_op);
+    m.impl("dsa_decode_topk_v6", dsa_decode_topk_v6_op);
     m.impl("fused_ar_add_rms_bf16", fused_ar_add_rms_bf16_op);
     m.impl("fused_ar_rms_bf16", fused_ar_rms_bf16_op);
     m.impl("fused_ar_add_rms_inplace_bf16", fused_ar_add_rms_inplace_bf16_op);
@@ -1199,6 +1335,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fp8_paged_mqa_logits", &fp8_paged_mqa_logits_op);
     m.def("fp8_prefill_mqa_logits", &fp8_prefill_mqa_logits_op);
     m.def("dsa_block_pruned_topk", &dsa_block_pruned_topk_op);
+    m.def("dsa_decode_logits_v6", &dsa_decode_logits_v6_op);
+    m.def("dsa_decode_topk_v6", &dsa_decode_topk_v6_op);
     m.def("fused_ar_add_rms_inplace_bf16", &fused_ar_add_rms_inplace_bf16_op);
     m.def("marlin_moe_decode_bf16", &marlin_moe_decode_bf16_op);
     m.def("marlin_linear_decode_bf16", &marlin_linear_decode_bf16_op);
